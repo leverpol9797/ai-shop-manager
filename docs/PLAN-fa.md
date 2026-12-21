@@ -54,11 +54,10 @@ app (Compose UI + ViewModel)
 - **AI-optional:** داشبورد و محصولات و استعلام موجودی بدون Provider کار می‌کنند؛ خطای AI فقط صفحه چت را تحت تأثیر قرار می‌دهد.
 - **Invisible AI:** دکمه‌ها و فرم‌ها Usecase قطعی صدا می‌زنند؛ Agent فقط از طریق Tool Registry به همان Usecaseها دسترسی دارد.
 
-### ماژول‌های Gradle پیشنهادی
-`:app`، `:core:model`، `:core:common`، `:core:datastore`، `:core:network`، `:core:designsystem`،
-`:feature:dashboard`، `:feature:products`، `:feature:inventory`، `:feature:chat`، `:feature:settings`،
-`:agent:runtime-adapter`، `:agent:tools`، `:agent:mcp`، `:data:woo`، `:data:ledger`.
-(اگر تعداد ماژول‌ها در شروع سنگین بود، در MVP می‌توان چند feature را موقتاً یکی کرد؛ مرز `core`/`data`/`agent` حفظ می‌شود.)
+### ساختار کد در MVP (اصلاح‌شده)
+یک ماژول Gradle `:app` با مرزهای پکیجی:
+`core/common`، `core/model`، `data/woo`، `data/local`، `data/secure`، `agent`، `feature/*`، `ui`، `nav`.
+مرزها با Interface و قرارداد نگه داشته می‌شوند، نه با ۱۵ فایل build.gradle. جداکردن ماژول فقط وقتی که کامپایل/چرخهٔ تست واقعاً کند شود.
 
 ## ۴. هستهٔ Runtime (واقعیت‌های بررسی‌شده)
 
@@ -80,7 +79,7 @@ app (Compose UI + ViewModel)
 - `PendingApproval`: برای دیالوگ تأیید و بازیابی پس از قطع Program.
 - Sessionهای چت در `.flog` نگه داشته می‌شوند (قرارداد Runtime)؛ فهرست و عنوان جلسات در Room آینه می‌شود.
 
-**سیاست موجودی MVP:** WooCommerce مرجع است. Ledger محلی فقط رویدادهای حاصل از عملیات اپ/Agent و sync را ثبت می‌کند؛ هیچ کسر موجودی جدا از Woo انجام نمی‌شود. ابزار تغییر موجودی باید سیاست `manage_stock` ووکامرس را بررسی کند و با `Idempotency-Key`/کنترل تکراری اجرا شود.
+**سیاست موجودی MVP (اصلاح‌شده):** WooCommerce مرجع است. در MVP به‌جای «Ledger» یک **Audit Trail** داریم (جدول `audit_log` در Room): تاریخچهٔ عملیات اپ/Agent + Snapshot موجودی هنگام خواندن. Ledger واقعی، رزرو و مغایرت‌یابی مال فاز بعد و نیازمند Backend پایدار است. هیچ کسر موجودی جدا از Woo انجام نمی‌شود؛ تغییر موجودی (فاز بعد) باید `manage_stock` را بررسی و با کنترل خوش‌بینانه (مقدار مطلق + مقدار قبلی) اجرا شود، چون WooCommerce هدر استاندارد `Idempotency-Key` ندارد.
 
 ## ۶. یکپارچه‌سازی‌ها
 
@@ -97,7 +96,8 @@ app (Compose UI + ViewModel)
 
 ### Provider (OpenAI-compatible)
 - `OpenAiModelClient`Runtime با Base URL/Model/API Key قابل تنظیم؛ جریان Streaming؛ لغو درخواست.
-- محدودیت MVP: فقط Chat Completions سازگار؛ Tool Calling باید تست شود؛ در صورت ناسازگاری Provider، Adapter جداگانه.
+- **Probe سازگاری**: تست سادهٔ Tool Call هنگام ذخیرهٔ Provider؛ در صورت عدم پشتیبانی، پیام روشن + حالت «چت بدون ابزار».
+- تست‌ها با **Fake Model Client** اسکریپت‌شده انجام شوند تا رفتار Approval/RTL/خطا بدون هزینهٔ API تکرارپذیر باشد.
 
 ## ۷. ابزارها و سطوح ریسک (MVP)
 
@@ -116,8 +116,14 @@ app (Compose UI + ViewModel)
 
 ## ۸. امنیت و حریم خصوصی
 
+- **هیچ ابزار HTTP خام یا Shell به مدل داده نمی‌شود**؛ فقط ابزارهای دامنه‌ای منتخب.
+- **تأیید به هش آرگومان‌های همان فراخوانی گره می‌خورد** و بعد از تأیید دوباره اعتبارسنجی می‌شود.
+- **خروجی Tool و MCP دادهٔ نامعتبر است، نه دستور**؛ سیاست روی «فراخوانی ابزار» اعمال می‌شود نه روی متن مدل.
+- **MCP**: هر سرور با رضایت صریح کاربر، Namespace ابزار، محدودیت حجم/زمان‌پاسخ، ابزار نوشتنی پیش‌فرض ASK.
+- **بودجه**: سقف گام، سقف توکن، Timeout، Cancel و تشخیص حلقه.
 - API Keyها/Secretها در **Android Keystore** (با `EncryptedSharedPreferences` یا معادل امن)؛ هرگز در Room، Log، Crash report یا APK.
 - `usesCleartextTraffic=false`؛ درخواست‌های HTTP رد می‌شوند (به‌جز شاید localhost برای تست که در Release خاموش است).
+- **PII به Provider نرود**: خروجی ابزارهای Agent به‌صورت پیش‌فرض ماسک‌شده (نام/تلفن/ایمیل/آدرس مشتری)؛ Session در `.flog` رمزنگاری‌شده نیست، پس دادهٔ حساس وارد Context نشود.
 - Backup خودکار اپ خاموش می‌شود تا Secret/Database خارج نشود؛ Screenshot در صفحه تنظیمات اختیاری/مسدود.
 - Audit بدون داده حساس؛ ورودی‌های کاربر در Prompt به‌عنوان داده (نه دستور) در نظر گرفته می‌شوند؛ Tool Result نامعتبر/مخرب باید با تأیید اجرا شود.
 - MCP Server ناشناس = کد/داده نامعتبر؛ نتایج آن به‌عنوان دستور اجرا نمی‌شود مگر Policy اجازه دهد.
@@ -135,7 +141,7 @@ app (Compose UI + ViewModel)
 
 | فاز | خروجی | معیار پذیرش |
 |---|---|---|
-| ۰ | نصب Toolchain، ساخت پروژه، بیلد APK خالی + اجرای Sample Runtime روی گوشی | APK روی دستگاه نصب و باز می‌شود؛ Sample چت با Provider واقعی جواب می‌دهد |
+| ۰ (Spike زمان‌دار) | بیلد روی GitHub Actions؛ اجرای Runtime نمونه: استریم + Tool + Approval؛ اتصال MCP به یک سرور نمونه | APK روی دستگاه نصب می‌شود؛ اگر Runtime سبز نشد، Fork/پچ محدود یا حلقهٔ Agent سبک داخلی تصمیم‌گیری می‌شود |
 | ۱ | اسکلت اپ + تنظیمات + اتصال Woo + داشبورد/محصولات/استعلام SKU (بدون AI) | با قطع Provider، همه این صفحات کار می‌کنند؛ کلید در Keystore است |
 | ۲ | چت Agent + Runtime Adapter + Toolهای محلی + Approval + MCP Client + Session | Agent به فروشگاه با Tool محلی وصل می‌شود؛ Tool حساس بدون تأیید اجرا نمی‌شود؛ اتصال به یک MCP Server نمونه |
 | ۳ (بعد MVP) | ویرایش محصول/موجودی/سفارش با تأیید، Ledger کامل، مغایرت‌یابی | تست‌های Idempotency و Audit |
@@ -153,7 +159,8 @@ app (Compose UI + ViewModel)
 ## ۱۲. ریسک‌ها و راهکار
 
 - **Runtime هنوز Snapshot است:** پین commit + تست واقعی؛ در صورت نیاز پچ محدود در Fork.
-- **نبود Android SDK در این محیط:** Java 21 و Node هست ولی SDK/Gradle/ADB نیست؛ فاز ۰ شامل دانلود Command-line Tools، Platform/Build-tools و نصب Gradle Wrapper است (نیاز به اینترنت پایدار و فضای دیسک؛ ~۲۶۷GB آزاد موجود است).
+- **Runtime Snapshot و ابزارهای SDK در این محیط ARM64:** بیلد روی GitHub Actions (x86-64) با commit پین‌شده؛ پورت `AgentRuntimePort` جلوی نوسان API را می‌گیرد.
+- **نبود Android SDK محلی:** Java 21 و Node هست ولی SDK/Gradle/ADB نیست؛ فاز ۰ شامل دانلود Command-line Tools، Platform/Build-tools و نصب Gradle Wrapper است (نیاز به اینترنت پایدار و فضای دیسک؛ ~۲۶۷GB آزاد موجود است).
 - **ناسازگاری Providerهای OpenAI-compatible در Tool Calling:** تست با یک مدل واقعی؛ Adapter اختصاصی در صورت نیاز.
 - **تنوع MCP Serverها:** اتصال عمومی + تست نمونه؛ ابزار وردپرس خاص MVP نیست.
 - **License:** جزئیات در بخش ۱۳؛ هیچ کد GPL/AGPL وارد اپ نمی‌شود مگر با تصمیم آگاهانه کاربر.
@@ -178,4 +185,5 @@ app (Compose UI + ViewModel)
 - تأیید انسانی: یک Tool با ریسک High بدون تأیید صریح اجرا نشود؛ رد کردن = عدم اجرا.
 - MCP: افزودن، تست اتصال، لیست Toolها و فراخوانی یک Tool از سرور نمونه با Policy ASK.
 - پایداری: چرخش صفحه، قطع/وصل شبکه، بستن و باز کردن اپ → Session و داده‌ها حفظ شوند.
+- **مسیر تأیید با ابزار آزمایشی dummy High-risk** تست می‌شود (بدون اثر روی فروشگاه) و در MVP هیچ نوشتن واقعی روی فروشگاه نیست.
 - خروجی: APK قابل نصب + گزارش تست + فایل‌های تغییرکرده.
