@@ -214,7 +214,9 @@ private fun Bubble(text: String, kind: ChatLine.Kind, streaming: Boolean = false
                     Text("ابزار", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 Text(
-                    text = markdown(text, headingSize = MaterialTheme.typography.titleMedium.fontSize) + if (streaming) " ▌" else "",
+                    text = markdown(text, headingSize = MaterialTheme.typography.titleMedium.fontSize).let {
+                        if (streaming) AnnotatedString(it.text + " ▌") else it
+                    },
                     color = fg,
                     style = MaterialTheme.typography.bodyLarge,
                 )
