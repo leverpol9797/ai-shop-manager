@@ -28,6 +28,7 @@ data class SettingsUi(
     val mcpServerUrl: String = "",
     val darkTheme: Boolean = false,
     val agentEnabled: Boolean = true,
+    val terminalEnabled: Boolean = false,
     val currency: String = "IRT",
     val calendar: String = "jalali",
     val testing: Boolean = false,
@@ -55,6 +56,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             mcpServerUrl = initial.mcpServerUrl,
             darkTheme = initial.darkTheme,
             agentEnabled = initial.agentEnabled,
+            terminalEnabled = initial.terminalEnabled,
             currency = initial.currency,
             calendar = initial.calendar,
         ),
@@ -87,6 +89,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             providerModel = u.providerModel,
             darkTheme = u.darkTheme,
             agentEnabled = u.agentEnabled,
+            terminalEnabled = u.terminalEnabled,
             currency = u.currency,
             calendar = u.calendar,
         )
@@ -101,6 +104,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             repo.setMcpServer(u.mcpServerName, u.mcpServerUrl)
             repo.setDarkTheme(u.darkTheme)
             repo.setAgentEnabled(u.agentEnabled)
+            repo.setTerminalEnabled(u.terminalEnabled)
             repo.setCurrency(u.currency)
             repo.setCalendar(u.calendar)
             if (u.consumerKey.isNotBlank()) container.secretStore.put(SecretStore.WOO_CONSUMER_KEY, u.consumerKey.trim())

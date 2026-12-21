@@ -1,5 +1,6 @@
 package ir.shopmanager.feature.dashboard
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -28,6 +29,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -36,8 +40,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.AppContainer
 import ir.shopmanager.core.common.formatMoney
+import ir.shopmanager.core.model.OrderSummary
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.ui.LoadingState
+import ir.shopmanager.ui.components.DateRangeChips
 import ir.shopmanager.ui.MessageState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,7 +53,9 @@ fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
         DashboardViewModel(container, settings.storeUrl)
     }
     val ui by vm.ui.collectAsStateWithLifecycle()
+    var rangeDays by androidx.compose.runtime.rememberSaveable { androidx.compose.runtime.mutableIntStateOf(0) }
     val currency = if (settings.currency.isBlank()) "IRT" else settings.currency
+    var selectedOrder by remember { mutableStateOf<OrderSummary?>(null) }
 
     when {
         ui.loading -> LoadingState()
@@ -83,8 +91,11 @@ fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
                     }
                 }
                 item {
+                    DateRangeChips(selectedDays = rangeDays, onSelect = { rangeDays = it })
+                }
+                item {
                     StatCard(
-                        title = "فروش امروز",
+                        title = if (rangeDays <= 1) "فروش امروز" else "فروش بازهٔ ${rangeDays} روزه",
                         value = ui.sales?.let { formatMoney(it.totalSales, currency) } ?: "—",
                         icon = { Icon(Icons.Filled.ShoppingCart, contentDescription = null) },
                     )
@@ -135,7 +146,7 @@ fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
                     item { Text("سفارشی دریافت نشد.", style = MaterialTheme.typography.bodyMedium) }
                 }
                 items(ui.orders, key = { "order-${it.id}" }) { o ->
-                    Card {
+                    Card(Modifier.clickable { selectedOrder = o }) {
                         Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Inventory2, contentDescription = null)
                             Spacer(Modifier.width(12.dp))
@@ -156,6 +167,14 @@ fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
                 }
             }
         }
+    }
+
+    selectedOrder?.let { order ->
+        OrderDetailSheet(
+            order = order,
+            currency = currency,
+            onDismiss = { selectedOrder = null },
+        )
     }
 }
 

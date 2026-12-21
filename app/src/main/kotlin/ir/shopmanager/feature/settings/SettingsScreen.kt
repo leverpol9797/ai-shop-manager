@@ -185,6 +185,21 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
             }
         }
 
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = ui.terminalEnabled, onCheckedChange = { v -> vm.update { copy(terminalEnabled = v) } })
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text("ابزار ترمینال و فایل برای دستیار")
+                    Text(
+                        "دستورهای خواندنی مجاز در فضای کاری خصوصی اپ؛ هر اجرا تأیید می‌خواهد.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
         item { HorizontalDivider() }
         item { SectionTitle("MCP Server (اختیاری)") }
         item {

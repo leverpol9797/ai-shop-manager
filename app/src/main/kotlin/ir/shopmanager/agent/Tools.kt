@@ -2,7 +2,13 @@ package ir.shopmanager.agent
 
 import ir.shopmanager.AppContainer
 import ir.shopmanager.data.woo.WooStore
+import ir.shopmanager.agent.net.HttpFetchTool
+import ir.shopmanager.agent.net.JsonTool
+import ir.shopmanager.agent.shell.ShellTool
+import ir.shopmanager.agent.shell.WorkspaceTools
+import ir.shopmanager.agent.shop.WooWriteTools
 import ir.shopmanager.core.common.Outcome
+import java.io.File
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.putJsonArray
@@ -177,10 +183,33 @@ class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
     }
 }
 
-fun buildAgentTools(container: AppContainer, storeUrl: String, currency: String): List<AgentTool> {
-    val general = GeneralTools().all()
-    val store = container.wooStore(storeUrl) ?: return general
-    return ShopTools(store, currency).all().filter { it.name != "audit.recent" } + general + DemoHighRiskTool()
+/**
+ * Assembles the tool set for one agent run. Store tools need a configured store;
+ * terminal/workspace tools stay off unless the user enabled them in settings.
+ */
+fun buildAgentTools(
+    container: AppContainer,
+    storeUrl: String,
+    currency: String,
+    terminalEnabled: Boolean = false,
+    workspaceDir: File,
+    extraTools: List<AgentTool> = emptyList(),
+): List<AgentTool> {
+    val tools = mutableListOf<AgentTool>()
+    container.wooStore(storeUrl)?.let { store ->
+        tools += ShopTools(store, currency).all().filter { it.name != "audit.recent" }
+        container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency).all() }
+    }
+    tools += GeneralTools().all()
+    tools += JsonTool()
+    tools += HttpFetchTool(logger = container.logger)
+    if (terminalEnabled) {
+        tools += ShellTool(workspaceDir, logger = container.logger)
+        tools += WorkspaceTools(workspaceDir, logger = container.logger).all()
+    }
+    tools += extraTools
+    tools += DemoHighRiskTool()
+    return tools
 }
 
 /** Tiny recursive-descent arithmetic evaluator: no scripting engine, no code execution. */

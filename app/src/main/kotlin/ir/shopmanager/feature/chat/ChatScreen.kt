@@ -61,7 +61,8 @@ import ir.shopmanager.ui.MessageState
 
 @Composable
 fun ChatScreen(container: AppContainer, settings: ShopSettings) {
-    val vm: ChatViewModel = viewModel { ChatViewModel(container, settings) }
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    val vm: ChatViewModel = viewModel { ChatViewModel(container, appContext, settings) }
     // Settings may change while the chat stays in the back stack: refresh without recreating the VM.
     androidx.compose.runtime.LaunchedEffect(settings) { vm.settings = settings }
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -155,7 +156,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                     }
                 }
                 Text(
-                    "${ui.availableModels.size} مدل",
+                    "${ui.availableModels.size} مدل · ${ui.activeToolCount} ابزار",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
