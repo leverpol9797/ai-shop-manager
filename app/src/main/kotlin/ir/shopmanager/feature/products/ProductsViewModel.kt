@@ -58,4 +58,12 @@ class ProductsViewModel(
             }
         }
     }
+
+    /** Replaces one list item after a confirmed write in the detail sheet, keeping order and keys. */
+    fun onProductUpdated(product: Product) {
+        val current = _ui.value.items
+        val index = current.indexOfFirst { it.id == product.id }
+        if (index < 0) return
+        _ui.value = _ui.value.copy(items = current.toMutableList().apply { set(index, product) })
+    }
 }

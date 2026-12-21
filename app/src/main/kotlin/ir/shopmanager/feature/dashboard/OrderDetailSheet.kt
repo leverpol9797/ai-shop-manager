@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +31,9 @@ import kotlinx.datetime.Instant
  * Read-only bottom sheet with an order summary.
  * The Jalali date is derived from the parsed [OrderSummary.dateCreated] when possible,
  * otherwise the raw value is shown.
+ *
+ * [onInvoice] opens the invoice screen for this order; the host owns navigation, so the
+ * default does nothing until it is wired.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -37,6 +41,7 @@ fun OrderDetailSheet(
     order: OrderSummary,
     currency: String,
     onDismiss: () -> Unit,
+    onInvoice: (OrderSummary) -> Unit = {},
 ) {
     val moneyCurrency = order.currency.ifBlank { currency.ifBlank { "IRT" } }
 
@@ -74,6 +79,11 @@ fun OrderDetailSheet(
                     fontWeight = FontWeight.Bold,
                 )
             }
+
+            Button(
+                onClick = { onInvoice(order) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("صدور فاکتور") }
 
             TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("بستن") }
         }

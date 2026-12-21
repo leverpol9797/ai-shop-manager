@@ -9,6 +9,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.Update
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -108,15 +109,60 @@ interface AgentDao {
     suspend fun messages(sessionId: String): List<AgentMessageEntity>
 }
 
+/**
+ * One registered MCP server. The header secret is deliberately absent: it lives in
+ * [ir.shopmanager.data.secure.SecretStore] under `mcp_header_<id>` and never touches Room.
+ * [lastStatus] is the last connection state ("ok"/"error") and [lastToolCount] the last tool count.
+ */
+@Entity(tableName = "mcp_server")
+data class McpServerEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val url: String,
+    val headerName: String? = null,
+    val enabled: Boolean = true,
+    val createdAt: Long,
+    val lastStatus: String? = null,
+    val lastToolCount: Int? = null,
+)
+
+@Dao
+interface McpServerDao {
+    @Query("SELECT * FROM mcp_server ORDER BY createdAt ASC, id ASC")
+    fun observeAll(): Flow<List<McpServerEntity>>
+
+    @Insert
+    suspend fun insert(server: McpServerEntity): Long
+
+    @Update
+    suspend fun update(server: McpServerEntity)
+
+    @Query("UPDATE mcp_server SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: Long, enabled: Boolean)
+
+    @Query("UPDATE mcp_server SET lastStatus = :status, lastToolCount = :toolCount WHERE id = :id")
+    suspend fun updateStatus(id: Long, status: String?, toolCount: Int?)
+
+    @Query("DELETE FROM mcp_server WHERE id = :id")
+    suspend fun delete(id: Long)
+}
+
 @Database(
-    entities = [AuditEntry::class, AppLogEntry::class, AgentSessionEntity::class, AgentMessageEntity::class],
-    version = 2,
+    entities = [
+        AuditEntry::class,
+        AppLogEntry::class,
+        AgentSessionEntity::class,
+        AgentMessageEntity::class,
+        McpServerEntity::class,
+    ],
+    version = 3,
     exportSchema = true,
 )
 abstract class ShopDatabase : RoomDatabase() {
     abstract fun auditDao(): AuditDao
     abstract fun logDao(): AppLogDao
     abstract fun agentDao(): AgentDao
+    abstract fun mcpServerDao(): McpServerDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -132,6 +178,15 @@ abstract class ShopDatabase : RoomDatabase() {
                     "CREATE TABLE IF NOT EXISTS `agent_message` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` TEXT NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, `toolCallsJson` TEXT, `toolCallId` TEXT, `createdAt` INTEGER NOT NULL)",
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_message_sessionId` ON `agent_message` (`sessionId`)")
+            }
+        }
+
+        /** Adds the MCP server table (MCP management screen). Header secrets stay in the Keystore. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `mcp_server` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `url` TEXT NOT NULL, `headerName` TEXT, `enabled` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `lastStatus` TEXT, `lastToolCount` INTEGER)",
+                )
             }
         }
     }

@@ -106,6 +106,14 @@ fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
                 currency = settings.currency,
                 onDismiss = { selected = null },
                 onCopySku = {}, // the sheet copies to the clipboard itself
+                canEdit = settings.storeUrl.isNotBlank(),
+                container = container,
+                storeUrl = settings.storeUrl,
+                onSaved = { updated ->
+                    // Keep the open sheet and the list in sync with the confirmed value.
+                    selected = updated
+                    vm.onProductUpdated(updated)
+                },
             )
         }
     }

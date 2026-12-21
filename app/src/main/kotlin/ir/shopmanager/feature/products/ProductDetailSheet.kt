@@ -13,11 +13,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -28,6 +31,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import ir.shopmanager.AppContainer
 import ir.shopmanager.core.common.formatMoney
 import ir.shopmanager.core.common.toPersianDigits
 import ir.shopmanager.core.common.toPriceLong
@@ -44,6 +52,8 @@ import ir.shopmanager.core.model.StockStatus
 
 /**
  * Read-only bottom sheet with a product's (or variation's) details.
+ * When [canEdit] is true (a store is configured), a button opens [ProductEditSheet] and
+ * [onSaved] refreshes the shown product after a confirmed write.
  * Coil is not a dependency, so the image is shown as a placeholder box.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,9 +63,16 @@ fun ProductDetailSheet(
     currency: String,
     onDismiss: () -> Unit,
     onCopySku: (String) -> Unit,
+    canEdit: Boolean = false,
+    container: AppContainer? = null,
+    storeUrl: String = "",
+    onSaved: (Product) -> Unit = {},
 ) {
     val context = LocalContext.current
     val moneyCurrency = currency.ifBlank { "IRT" }
+    // The sheet refreshes its own copy after a save; the caller may also replace the list item.
+    var shown by remember(product) { mutableStateOf(product) }
+    var editing by remember { mutableStateOf(false) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -66,7 +83,7 @@ fun ProductDetailSheet(
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(product.name, style = MaterialTheme.typography.titleLarge)
+            Text(shown.name, style = MaterialTheme.typography.titleLarge)
 
             // Coil is not a dependency: show a placeholder instead of the remote image.
             Box(
@@ -85,7 +102,7 @@ fun ProductDetailSheet(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        if (product.imageUrl.isNullOrBlank()) "بدون تصویر" else "پیش‌نمایش تصویر در دسترس نیست",
+                        if (shown.imageUrl.isNullOrBlank()) "بدون تصویر" else "پیش‌نمایش تصویر در دسترس نیست",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -94,17 +111,17 @@ fun ProductDetailSheet(
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "SKU: ${product.sku.ifBlank { "—" }}",
+                    "SKU: ${shown.sku.ifBlank { "—" }}",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
-                    enabled = product.sku.isNotBlank(),
+                    enabled = shown.sku.isNotBlank(),
                     onClick = {
-                        copyToClipboard(context, "SKU", product.sku)
+                        copyToClipboard(context, "SKU", shown.sku)
                         Toast.makeText(context, "کپی شد", Toast.LENGTH_SHORT).show()
-                        onCopySku(product.sku)
+                        onCopySku(shown.sku)
                     },
                 ) {
                     Icon(Icons.Filled.ContentCopy, contentDescription = "کپی SKU")
@@ -112,34 +129,59 @@ fun ProductDetailSheet(
             }
 
             Text(
-                formatMoney(product.price, moneyCurrency),
+                formatMoney(shown.price, moneyCurrency),
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
             )
-            if (product.regularPrice.isNotBlank() && priceDiffers(product.regularPrice, product.price)) {
+            if (shown.regularPrice.isNotBlank() && priceDiffers(shown.regularPrice, shown.price)) {
                 Text(
-                    "قیمت اصلی: ${formatMoney(product.regularPrice, moneyCurrency)}",
+                    "قیمت اصلی: ${formatMoney(shown.regularPrice, moneyCurrency)}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textDecoration = TextDecoration.LineThrough,
                 )
             }
 
-            StockBadge(product)
+            StockBadge(shown)
 
             HorizontalDivider()
 
-            DetailRow("نوع محصول", productTypeLabelFa(product.type))
-            if (product.isVariation) {
+            DetailRow("نوع محصول", productTypeLabelFa(shown.type))
+            if (shown.isVariation) {
                 DetailRow("تنوع محصول", "از محصول والد")
-                DetailRow("شناسه محصول والد", product.parentId?.toString() ?: "—")
+                DetailRow("شناسه محصول والد", shown.parentId?.toString() ?: "—")
             }
-            if (product.manageStock && product.stockQuantity != null) {
-                DetailRow("موجودی انبار", product.stockQuantity?.toPersianDigits() ?: "—")
+            if (shown.manageStock && shown.stockQuantity != null) {
+                DetailRow("موجودی انبار", shown.stockQuantity?.toPersianDigits() ?: "—")
+            }
+
+            if (canEdit && container != null) {
+                Button(
+                    onClick = { editing = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.Edit, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("ویرایش قیمت/موجودی")
+                }
             }
 
             TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("بستن") }
         }
+    }
+
+    if (editing && canEdit && container != null) {
+        ProductEditSheet(
+            product = shown,
+            container = container,
+            storeUrl = storeUrl,
+            currency = moneyCurrency,
+            onSaved = { updated ->
+                shown = updated
+                onSaved(updated)
+            },
+            onDismiss = { editing = false },
+        )
     }
 }
 

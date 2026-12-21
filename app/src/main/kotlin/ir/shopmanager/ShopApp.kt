@@ -3,6 +3,7 @@ package ir.shopmanager
 import android.content.Context
 import androidx.room.Room
 import ir.shopmanager.core.common.AppLogger
+import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.SettingsRepository
 import ir.shopmanager.data.local.ShopDatabase
 import ir.shopmanager.data.secure.SecretStore
@@ -32,11 +33,16 @@ class AppContainer(context: Context) {
     val secretStore = SecretStore(context)
     val settingsRepository = SettingsRepository(context)
     val database: ShopDatabase = Room.databaseBuilder(context, ShopDatabase::class.java, "shop.db")
-        .addMigrations(ShopDatabase.MIGRATION_1_2)
+        .addMigrations(ShopDatabase.MIGRATION_1_2, ShopDatabase.MIGRATION_2_3)
         .fallbackToDestructiveMigration()
         .build()
 
     val logger = AppLogger(database.logDao(), appScope)
+
+    /** MCP server registry (Room rows) with header secrets in the Keystore. */
+    val mcpServerRepository: McpServerRepository by lazy {
+        McpServerRepository(database.mcpServerDao(), secretStore, logger)
+    }
 
     /**
      * Builds a Woo client from the given URL + Keystore secrets.

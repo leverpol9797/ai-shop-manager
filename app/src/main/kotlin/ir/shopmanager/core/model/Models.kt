@@ -37,6 +37,28 @@ data class OrderSummary(
     val itemsCount: Int,
 )
 
+/** One line of an order. The line total is a decimal string in the store currency. */
+data class OrderLine(
+    val id: Long,
+    val name: String,
+    val quantity: Int,
+    val total: String,
+)
+
+/**
+ * Order header and lines needed by the invoice screen. Customer name, phone, email and
+ * address are deliberately not modelled, so no customer PII leaves the store request.
+ */
+data class OrderDetail(
+    val id: Long,
+    val number: String,
+    val status: String,
+    val currency: String,
+    val total: String,
+    val dateCreated: String,
+    val lines: List<OrderLine>,
+)
+
 data class SalesReport(
     val totalSales: String,
     val netSales: String,

@@ -39,6 +39,8 @@ import ir.shopmanager.feature.chat.ChatScreen
 import ir.shopmanager.feature.dashboard.DashboardScreen
 import ir.shopmanager.feature.inventory.InventoryScreen
 import ir.shopmanager.feature.logs.LogsScreen
+import ir.shopmanager.feature.invoice.InvoiceScreen
+import ir.shopmanager.feature.mcp.McpServersScreen
 import ir.shopmanager.feature.products.ProductsScreen
 import ir.shopmanager.feature.settings.SettingsScreen
 import kotlinx.coroutines.launch
@@ -50,6 +52,12 @@ enum class Dest(val route: String, val labelFa: String, val icon: ImageVector) {
     Chat("chat", "دستیار", Icons.AutoMirrored.Filled.Chat),
     Logs("logs", "لاگ", Icons.Filled.Terminal),
     Settings("settings", "تنظیمات", Icons.Filled.Settings),
+}
+
+/** Screens reached from inside another screen; no drawer entry. */
+object Routes {
+    const val INVOICE = "invoice/{orderId}"
+    const val MCP = "mcp"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -112,12 +120,33 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                 startDestination = Dest.Dashboard.route,
                 modifier = Modifier.padding(padding),
             ) {
-                composable(Dest.Dashboard.route) { DashboardScreen(container, settings) }
+                composable(Dest.Dashboard.route) {
+                    DashboardScreen(
+                        container,
+                        settings,
+                        onInvoice = { order -> navController.navigate("invoice/${order.id}") },
+                    )
+                }
                 composable(Dest.Products.route) { ProductsScreen(container, settings) }
                 composable(Dest.Inventory.route) { InventoryScreen(container, settings) }
                 composable(Dest.Chat.route) { ChatScreen(container, settings) }
                 composable(Dest.Logs.route) { LogsScreen(container) }
-                composable(Dest.Settings.route) { SettingsScreen(container, settings) }
+                composable(Dest.Settings.route) {
+                    SettingsScreen(container, settings, onOpenMcp = { navController.navigate(Routes.MCP) })
+                }
+                composable(Routes.MCP) { McpServersScreen(container) }
+                composable(
+                    Routes.INVOICE,
+                    arguments = listOf(androidx.navigation.navArgument("orderId") { type = androidx.navigation.NavType.LongType }),
+                ) { entry ->
+                    val orderId = entry.arguments?.getLong("orderId") ?: 0L
+                    InvoiceScreen(
+                        container = container,
+                        orderId = orderId,
+                        currency = settings.currency,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
             }
         }
     }

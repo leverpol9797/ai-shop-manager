@@ -3,6 +3,7 @@ package ir.shopmanager.feature.logs
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -10,9 +11,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -20,14 +24,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -35,20 +46,23 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.AppContainer
-import ir.shopmanager.core.common.JalaliDate
 import ir.shopmanager.core.common.LogLevel
-import kotlinx.datetime.Instant
+import ir.shopmanager.ui.components.DateRangeChips
 
 @Composable
 fun LogsScreen(container: AppContainer) {
     val vm: LogsViewModel = viewModel { LogsViewModel(container) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val entries = LogsViewModel.filtered(ui)
+    val entries = vm.filtered()
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             FilterChip(selected = ui.levelFilter == null, onClick = { vm.setLevel(null) }, label = { Text("همه") })
@@ -60,7 +74,14 @@ fun LogsScreen(container: AppContainer) {
                 )
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        DateRangeChips(selectedDays = ui.days, onSelect = vm::setDays)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             OutlinedTextField(
                 value = ui.search,
                 onValueChange = vm::setSearch,
@@ -74,14 +95,26 @@ fun LogsScreen(container: AppContainer) {
                 vm.markCopied()
                 Toast.makeText(context, "در کلیپ‌بورد کپی شد", Toast.LENGTH_SHORT).show()
             }) { Icon(Icons.Filled.ContentCopy, contentDescription = "کپی همه") }
-            IconButton(onClick = vm::clear) { Icon(Icons.Filled.Delete, contentDescription = "پاک کردن") }
+            IconButton(onClick = { confirmClear = true }) { Icon(Icons.Filled.Delete, contentDescription = "پاک کردن") }
         }
-        Text(
-            "${entries.size} رویداد · لاگ‌ها قبل از ذخیره پاک‌سازی می‌شوند (بدون کلید)",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "${entries.size} رویداد · لاگ‌ها قبل از ذخیره پاک‌سازی می‌شوند (بدون کلید)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { shareLog(context, vm.shareText()) }) {
+                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("اشتراک‌گذاری")
+            }
+        }
         LazyColumn(
             contentPadding = PaddingValues(bottom = 24.dp),
             modifier = Modifier.fillMaxSize(),
@@ -92,22 +125,67 @@ fun LogsScreen(container: AppContainer) {
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                         .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.small)
-                        .padding(10.dp)
-                        .horizontalScroll(rememberScrollState()),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${LogFilters.formatTimestamp(entry.timestamp)} · ${entry.level} · ${entry.tag}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (entry.level == "E") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = {
+                            copy(context, LogFilters.formatLine(entry))
+                            Toast.makeText(context, "خط در کلیپ‌بورد کپی شد", Toast.LENGTH_SHORT).show()
+                        }, modifier = Modifier.size(28.dp)) {
+                            Icon(
+                                Icons.Filled.ContentCopy,
+                                contentDescription = "کپی این خط",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
                     Text(
-                        "${JalaliDate.fromInstant(Instant.fromEpochMilliseconds(entry.timestamp))} · ${entry.level} · ${entry.tag}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (entry.level == "E") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        entry.message,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp),
                     )
-                    Text(entry.message, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("پاک کردن همه لاگ‌ها") },
+            text = { Text("همه رویدادهای ثبت‌شده حذف می‌شوند. این کار قابل بازگشت نیست.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.clear()
+                    confirmClear = false
+                }) { Text("پاک کن") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("انصراف") }
+            },
+        )
     }
 }
 
 private fun copy(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     clipboard.setPrimaryClip(ClipData.newPlainText("logs", text))
+}
+
+private fun shareLog(context: Context, text: String) {
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, text)
+    }
+    context.startActivity(Intent.createChooser(intent, "اشتراک‌گذاری لاگ"))
 }

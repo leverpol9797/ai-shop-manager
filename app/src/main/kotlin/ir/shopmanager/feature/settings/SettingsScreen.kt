@@ -1,5 +1,6 @@
 package ir.shopmanager.feature.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -38,7 +39,7 @@ import ir.shopmanager.AppContainer
 import ir.shopmanager.data.local.ShopSettings
 
 @Composable
-fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
+fun SettingsScreen(container: AppContainer, settings: ShopSettings, onOpenMcp: () -> Unit) {
     val vm: SettingsViewModel = viewModel { SettingsViewModel(container, settings) }
     val ui by vm.ui.collectAsStateWithLifecycle()
 
@@ -203,23 +204,24 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
         item { HorizontalDivider() }
         item { SectionTitle("MCP Server (اختیاری)") }
         item {
-            OutlinedTextField(
-                value = ui.mcpServerName,
-                onValueChange = { v -> vm.update { copy(mcpServerName = v) } },
-                label = { Text("نام سرور") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-        }
-        item {
-            OutlinedTextField(
-                value = ui.mcpServerUrl,
-                onValueChange = { v -> vm.update { copy(mcpServerUrl = v) } },
-                label = { Text("آدرس سرور MCP") },
-                placeholder = { Text("https://…/mcp") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenMcp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("مدیریت سرورهای MCP", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "افزودن، ویرایش، تست اتصال و دریافت ابزارهای سرورهای MCP",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("‹", style = MaterialTheme.typography.titleLarge)
+                }
+            }
         }
 
         item { HorizontalDivider() }

@@ -24,6 +24,7 @@ data class SettingsUi(
     val providerBaseUrl: String = "",
     val providerModel: String = "",
     val providerKeySet: Boolean = false,
+    // MCP servers are managed on their own screen now; these stay only so the chat keeps its legacy single-server setting.
     val mcpServerName: String = "",
     val mcpServerUrl: String = "",
     val darkTheme: Boolean = false,
@@ -52,8 +53,6 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             providerBaseUrl = initial.providerBaseUrl,
             providerModel = initial.providerModel,
             providerKeySet = container.secretStore.contains(SecretStore.PROVIDER_API_KEY),
-            mcpServerName = initial.mcpServerName,
-            mcpServerUrl = initial.mcpServerUrl,
             darkTheme = initial.darkTheme,
             agentEnabled = initial.agentEnabled,
             terminalEnabled = initial.terminalEnabled,
@@ -101,7 +100,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             val repo = container.settingsRepository
             repo.setStore(u.storeUrl, u.storeName)
             repo.setProvider(u.providerBaseUrl, u.providerModel)
-            repo.setMcpServer(u.mcpServerName, u.mcpServerUrl)
+            // MCP servers are managed on the MCP screen; the legacy mcp_server_url setting is left untouched here.
             repo.setDarkTheme(u.darkTheme)
             repo.setAgentEnabled(u.agentEnabled)
             repo.setTerminalEnabled(u.terminalEnabled)

@@ -3,6 +3,8 @@ package ir.shopmanager.data.woo
 import ir.shopmanager.core.common.AppError
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.Outcome
+import ir.shopmanager.core.model.OrderDetail
+import ir.shopmanager.core.model.OrderLine
 import ir.shopmanager.core.model.OrderSummary
 import ir.shopmanager.core.model.Product
 import ir.shopmanager.core.model.SalesReport
@@ -42,6 +44,9 @@ interface WooStore {
     suspend fun lowStockProducts(threshold: Int = 3, limit: Int = 10): Outcome<List<Product>>
     suspend fun productBySku(sku: String): Outcome<Product?>
     suspend fun product(id: Long): Outcome<Product>
+
+    /** Order header and line items for the invoice screen; no customer PII is mapped. */
+    suspend fun orderDetail(id: Long): Outcome<OrderDetail>
 }
 
 /** Credentials live only in memory for the duration of a request; they come from the Keystore. */
@@ -141,6 +146,9 @@ class WooRestClient(
     override suspend fun product(id: Long): Outcome<Product> =
         get("/wp-json/wc/v3/products/$id") { body -> body.jsonObject.toProduct() }
 
+    override suspend fun orderDetail(id: Long): Outcome<OrderDetail> =
+        get("/wp-json/wc/v3/orders/$id") { body -> body.jsonObject.toOrderDetail() }
+
     private suspend fun <T> get(
         path: String,
         query: Map<String, String> = emptyMap(),
@@ -231,4 +239,22 @@ private fun JsonObject.toOrderSummary(): OrderSummary = OrderSummary(
     currency = this["currency"]?.jsonPrimitive?.contentOrNull ?: "",
     dateCreated = this["date_created"]?.jsonPrimitive?.contentOrNull ?: "",
     itemsCount = this["line_items"]?.jsonArray?.size ?: 0,
+)
+
+/** Maps only invoice-relevant fields; customer/billing/shipping fields are intentionally ignored. */
+private fun JsonObject.toOrderDetail(): OrderDetail = OrderDetail(
+    id = this["id"]?.jsonPrimitive?.longOrNull ?: 0,
+    number = this["number"]?.jsonPrimitive?.contentOrNull ?: (this["id"]?.jsonPrimitive?.contentOrNull ?: ""),
+    status = this["status"]?.jsonPrimitive?.contentOrNull ?: "",
+    currency = this["currency"]?.jsonPrimitive?.contentOrNull ?: "",
+    total = this["total"]?.jsonPrimitive?.contentOrNull ?: "0",
+    dateCreated = this["date_created"]?.jsonPrimitive?.contentOrNull ?: "",
+    lines = this["line_items"]?.jsonArray?.map { it.jsonObject.toOrderLine() }.orEmpty(),
+)
+
+private fun JsonObject.toOrderLine(): OrderLine = OrderLine(
+    id = this["id"]?.jsonPrimitive?.longOrNull ?: 0,
+    name = this["name"]?.jsonPrimitive?.contentOrNull ?: "",
+    quantity = this["quantity"]?.jsonPrimitive?.intOrNull ?: 0,
+    total = this["total"]?.jsonPrimitive?.contentOrNull ?: "0",
 )

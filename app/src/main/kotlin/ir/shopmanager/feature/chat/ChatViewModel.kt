@@ -17,6 +17,8 @@ import ir.shopmanager.agent.ToolExecutor
 import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.mcp.McpClient
+import ir.shopmanager.data.local.McpServerEntity
+import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.AgentSessionEntity
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.data.secure.SecretStore
@@ -62,6 +64,7 @@ class ChatViewModel(
     private var approvalDeferred: CompletableDeferred<ApprovalDecision>? = null
     private var runJob: Job? = null
     private val history = mutableListOf<ChatMessage>()
+    private var enabledMcpServers: List<McpServerEntity> = emptyList()
 
     private val systemPrompt = """
         تو دستیار مدیر یک فروشگاه ووکامرس هستی و فارسی و کوتاه پاسخ می‌دهی.
@@ -79,6 +82,11 @@ class ChatViewModel(
             }
         }
         viewModelScope.launch { fetchModels() }
+        viewModelScope.launch {
+            container.mcpServerRepository.servers.collect { servers ->
+                enabledMcpServers = servers.filter { it.enabled }
+            }
+        }
     }
 
     private fun newSessionId() = "s-" + UUID.randomUUID().toString().take(13)
@@ -160,20 +168,29 @@ class ChatViewModel(
         runJob = viewModelScope.launch {
             val provider = OpenAiCompatibleClient(container.logger)
             val extra = mutableListOf<AgentTool>()
-            var mcp: McpClient? = null
-            if (settings.mcpServerUrl.isNotBlank()) {
-                mcp = McpClient(settings.mcpServerUrl, headers = { emptyMap() }, logger = container.logger)
-                when (val init = mcp.initialize()) {
+            val openClients = mutableListOf<McpClient>()
+            for (server in enabledMcpServers) {
+                val headerName = server.headerName?.takeIf { it.isNotBlank() }
+                val headerValue = headerName?.let { container.secretStore.get(McpServerRepository.headerKey(server.id)) }
+                val client = McpClient(
+                    server.url,
+                    headers = {
+                        if (headerName != null && !headerValue.isNullOrBlank()) mapOf(headerName to headerValue) else emptyMap()
+                    },
+                    logger = container.logger,
+                )
+                openClients += client
+                when (val init = client.initialize()) {
                     is ir.shopmanager.core.common.Outcome.Ok -> {
-                        val serverId = settings.mcpServerName.ifBlank { "mcp" }.replace(Regex("[^A-Za-z0-9_-]"), "_")
-                        when (val loaded = McpAgentTools(mcp, serverId).load()) {
+                        val serverId = McpServerRepository.serverId(server)
+                        when (val loaded = McpAgentTools(client, serverId, server.name).load()) {
                             is ir.shopmanager.core.common.Outcome.Ok -> extra += loaded.value
                             is ir.shopmanager.core.common.Outcome.Err ->
-                                appendLine(ChatLine("MCP: ${loaded.error.messageFa}", ChatLine.Kind.Error))
+                                appendLine(ChatLine("MCP ${server.name}: ${loaded.error.messageFa}", ChatLine.Kind.Error))
                         }
                     }
                     is ir.shopmanager.core.common.Outcome.Err ->
-                        appendLine(ChatLine("MCP: ${init.error.messageFa}", ChatLine.Kind.Error))
+                        appendLine(ChatLine("MCP ${server.name}: ${init.error.messageFa}", ChatLine.Kind.Error))
                 }
             }
             val tools = buildAgentTools(
@@ -222,7 +239,7 @@ class ChatViewModel(
                 runCatching { container.sessionStore.touchSession(sessionId, titleOf(text), _selectedModel.value) }
                 runCatching { container.sessionStore.trim(sessionId) }
             }
-            mcp?.close()
+            openClients.forEach { runCatching { it.close() } }
             _ui.value = _ui.value.copy(running = false, streaming = "")
         }
     }

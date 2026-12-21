@@ -48,7 +48,11 @@ import ir.shopmanager.ui.MessageState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
+fun DashboardScreen(
+    container: AppContainer,
+    settings: ShopSettings,
+    onInvoice: (OrderSummary) -> Unit = {},
+) {
     val vm: DashboardViewModel = viewModel(key = "dashboard-${settings.storeUrl}") {
         DashboardViewModel(container, settings.storeUrl)
     }
@@ -174,6 +178,7 @@ fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
             order = order,
             currency = currency,
             onDismiss = { selectedOrder = null },
+            onInvoice = { onInvoice(it); selectedOrder = null },
         )
     }
 }
