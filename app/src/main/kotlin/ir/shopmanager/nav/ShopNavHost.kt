@@ -9,6 +9,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +49,7 @@ enum class Dest(val route: String, val labelFa: String, val icon: ImageVector) {
     Settings("settings", "تنظیمات", Icons.Filled.Settings),
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
     val navController: NavHostController = rememberNavController()

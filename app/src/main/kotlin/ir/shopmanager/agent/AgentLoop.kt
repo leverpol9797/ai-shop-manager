@@ -82,9 +82,9 @@ class ToolExecutor(
     }
 
     private suspend fun record(tool: AgentTool, args: JsonObject, status: String, summary: String, approval: String = "auto") {
-        audit ?: return
+        val dao = audit ?: return
         runCatching {
-            audit.insert(
+            dao.insert(
                 AuditEntry(
                     timestamp = System.currentTimeMillis(),
                     actor = actor,
