@@ -8,6 +8,8 @@ import ir.shopmanager.data.local.AuditEntry
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.data.secure.SecretStore
 import ir.shopmanager.data.woo.WooCredentials
+import ir.shopmanager.agent.OpenAiCompatibleClient
+import ir.shopmanager.agent.ProviderEvent
 import ir.shopmanager.data.woo.WooRestClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +33,9 @@ data class SettingsUi(
     val testing: Boolean = false,
     val testMessage: String? = null,
     val testOk: Boolean = false,
+    val providerTesting: Boolean = false,
+    val providerTestMessage: String? = null,
+    val providerTestOk: Boolean = false,
     val saved: Boolean = false,
     val audit: List<AuditEntry> = emptyList(),
 )
@@ -69,6 +74,21 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
         _ui.value = _ui.value.block().copy(saved = false)
     }
 
+    /** Keeps the chat/agent settings in the VM in sync with what the user typed, without a save round-trip. */
+    fun currentSettings(initial: ShopSettings): ShopSettings {
+        val u = _ui.value
+        return initial.copy(
+            storeUrl = u.storeUrl,
+            storeName = u.storeName,
+            providerBaseUrl = u.providerBaseUrl,
+            providerModel = u.providerModel,
+            darkTheme = u.darkTheme,
+            agentEnabled = u.agentEnabled,
+            currency = u.currency,
+            calendar = u.calendar,
+        )
+    }
+
     fun save() {
         val u = _ui.value
         viewModelScope.launch {
@@ -90,9 +110,58 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
     }
 
     fun saveProviderKey(key: String) {
-        if (key.isBlank()) return
-        container.secretStore.put(SecretStore.PROVIDER_API_KEY, key.trim())
-        _ui.value = _ui.value.copy(providerKeySet = true)
+        val clean = SecretStore.sanitize(key)
+        if (clean.isBlank()) return
+        container.secretStore.put(SecretStore.PROVIDER_API_KEY, clean)
+        container.logger.i("Settings", "provider key saved len=${clean.length}")
+        _ui.value = _ui.value.copy(providerKeySet = true, providerTestMessage = null)
+    }
+
+    fun testProvider() {
+        val u = _ui.value
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(providerTesting = true, providerTestMessage = null)
+            val key = container.secretStore.get(SecretStore.PROVIDER_API_KEY)
+            if (key.isNullOrBlank()) {
+                _ui.value = _ui.value.copy(
+                    providerTesting = false, providerTestOk = false,
+                    providerTestMessage = "اول کلید API را ثبت کن.",
+                )
+                return@launch
+            }
+            val event = OpenAiCompatibleClient(container.logger).probe(u.providerBaseUrl, key, u.providerModel)
+            _ui.value = when (event) {
+                is ProviderEvent.AssistantDone -> _ui.value.copy(
+                    providerTesting = false, providerTestOk = true, providerTestMessage = event.message.content,
+                )
+                is ProviderEvent.Failed -> _ui.value.copy(
+                    providerTesting = false, providerTestOk = false, providerTestMessage = event.messageFa,
+                )
+                else -> _ui.value.copy(providerTesting = false, providerTestOk = false, providerTestMessage = "پاسخ نامنتظره")
+            }
+        }
+    }
+
+    fun testConnectionWithForm() {
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(testing = true, testMessage = null)
+            val u = _ui.value
+            val key = u.consumerKey.trim().ifBlank { container.secretStore.get(SecretStore.WOO_CONSUMER_KEY).orEmpty() }
+            val secret = if (u.consumerSecret.isNotBlank() && u.consumerSecret != "••••••••") u.consumerSecret.trim()
+            else container.secretStore.get(SecretStore.WOO_CONSUMER_SECRET).orEmpty()
+            if (key.isBlank() || secret.isBlank() || u.storeUrl.isBlank()) {
+                _ui.value = _ui.value.copy(testing = false, testOk = false, testMessage = "آدرس فروشگاه، Consumer Key و Secret را کامل وارد کن.")
+                return@launch
+            }
+            val client = WooRestClient(WooCredentials(u.storeUrl, key, secret), logger = container.logger)
+            when (val r = client.testConnection()) {
+                is Outcome.Ok -> _ui.value = _ui.value.copy(
+                    testing = false, testOk = true,
+                    testMessage = "اتصال برقرار شد: ${r.value.name} (ووکامرس ${r.value.wcVersion})",
+                )
+                is Outcome.Err -> _ui.value = _ui.value.copy(testing = false, testOk = false, testMessage = r.error.messageFa)
+            }
+        }
     }
 
     fun testConnection() {

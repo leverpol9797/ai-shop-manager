@@ -24,10 +24,10 @@ class SecretStore(context: Context) {
     }
 
     fun put(key: String, value: String) {
-        prefs.edit().putString(key, value).apply()
+        prefs.edit().putString(key, sanitize(value)).apply()
     }
 
-    fun get(key: String): String? = prefs.getString(key, null)
+    fun get(key: String): String? = prefs.getString(key, null)?.let(::sanitize)?.takeIf { it.isNotEmpty() }
 
     fun remove(key: String) {
         prefs.edit().remove(key).apply()
@@ -36,6 +36,12 @@ class SecretStore(context: Context) {
     fun contains(key: String): Boolean = prefs.contains(key)
 
     companion object {
+        // RTL marks and zero-width characters sneak in when keys are pasted from Persian pages and break auth.
+        private val invisible = Regex("[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]")
+
+        fun sanitize(value: String): String =
+            invisible.replace(value, "").trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
         const val WOO_CONSUMER_KEY = "woo_consumer_key"
         const val WOO_CONSUMER_SECRET = "woo_consumer_secret"
         const val PROVIDER_API_KEY = "provider_api_key"

@@ -1,8 +1,6 @@
 package ir.shopmanager.feature.chat
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,11 +17,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,7 +41,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -50,11 +58,12 @@ import ir.shopmanager.ui.MessageState
 
 @Composable
 fun ChatScreen(container: AppContainer, settings: ShopSettings) {
-    val vm: ChatViewModel = viewModel(key = "chat-${settings.storeUrl}-${settings.providerModel}") {
-        ChatViewModel(container, settings)
-    }
+    val vm: ChatViewModel = viewModel { ChatViewModel(container, settings) }
+    // Settings may change while the chat stays in the back stack: refresh without recreating the VM.
+    androidx.compose.runtime.LaunchedEffect(settings) { vm.settings = settings }
     val ui by vm.ui.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
+    var historyOpen by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(ui.lines.size, ui.streaming) {
@@ -63,6 +72,24 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = { historyOpen = true }) { Icon(Icons.Filled.History, contentDescription = "تاریخچه") }
+            IconButton(onClick = vm::newSession) { Icon(Icons.Filled.Add, contentDescription = "گفتگوی جدید") }
+            Text(
+                "دستیار",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                settings.providerModel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         if (!settings.agentEnabled) {
             MessageState("دستیار غیرفعال است", "آن را از تنظیمات روشن کن. فروشگاه و استعلام موجودی مستقل از دستیار کار می‌کنند.")
         } else if (ui.notConfigured) {
@@ -77,7 +104,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 if (ui.lines.isEmpty() && ui.streaming.isEmpty()) {
                     item {
                         Text(
-                            "سلام! می‌توانم محصول را جستجو کنم، موجودی SKU را بپرسم یا سفارش‌های اخیر را خلاصه کنم. تغییر موجودی فقط با تأیید تو انجام می‌شود.",
+                            "سلام! می‌توانم زمان را بگویم، محاسبه کنم، و بعد از اتصال فروشگاه محصول را جستجو یا موجودی SKU را استعلام کنم. تغییر موجودی فقط با تأیید تو انجام می‌شود.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -86,10 +113,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 itemsIndexed(ui.lines) { _, line -> Bubble(line.text, line.kind) }
                 if (ui.streaming.isNotEmpty()) item { Bubble(ui.streaming, ChatLine.Kind.Assistant, streaming = true) }
             }
-            Row(
-                Modifier.fillMaxWidth().padding(12.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
+            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
@@ -101,13 +125,39 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 if (ui.running) {
                     IconButton(onClick = vm::cancel) { Icon(Icons.Filled.Stop, contentDescription = "توقف") }
                 } else {
-                    IconButton(
-                        onClick = { vm.send(input); input = "" },
-                        enabled = input.isNotBlank(),
-                    ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "ارسال") }
+                    IconButton(onClick = { vm.send(input); input = "" }, enabled = input.isNotBlank()) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "ارسال")
+                    }
                 }
             }
         }
+    }
+
+    if (historyOpen) {
+        AlertDialog(
+            onDismissRequest = { historyOpen = false },
+            title = { Text("گفتگوها") },
+            text = {
+                if (ui.sessions.isEmpty()) {
+                    Text("هنوز گفتگویی ذخیره نشده.")
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        itemsIndexed(ui.sessions) { _, s ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { vm.openSession(s); historyOpen = false },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(s.title, maxLines = 1) }
+                                IconButton(onClick = { vm.deleteSession(s) }) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "حذف")
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { historyOpen = false }) { Text("بستن") } },
+        )
     }
 
     ui.pendingApproval?.let { approval ->
@@ -129,7 +179,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 Row {
                     TextButton(onClick = { vm.resolveApproval(ApprovalDecision.Deny) }) { Text("رد") }
                     if (approval.risk != RiskLevel.Critical) {
-                        TextButton(onClick = { vm.resolveApproval(ApprovalDecision.ApproveForSession) }) { Text("تأیید این ابزار در این جلسه") }
+                        TextButton(onClick = { vm.resolveApproval(ApprovalDecision.ApproveForSession) }) { Text("تأیید در این جلسه") }
                     }
                 }
             },
@@ -158,16 +208,62 @@ private fun Bubble(text: String, kind: ChatLine.Kind, streaming: Boolean = false
         else -> MaterialTheme.colorScheme.onSurface
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = alignment) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = bg),
-            shape = RoundedCornerShape(16.dp),
-        ) {
+        Card(colors = CardDefaults.cardColors(containerColor = bg), shape = RoundedCornerShape(16.dp)) {
             Column(Modifier.padding(12.dp)) {
                 if (kind == ChatLine.Kind.Tool) {
                     Text("ابزار", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
-                Text(text + if (streaming) " ▌" else "", color = fg, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = markdown(text) + if (streaming) " ▌" else "",
+                    color = fg,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
             }
+        }
+    }
+}
+
+/** Small, safe Markdown subset: ```code```, **bold**, `inline`, headings and bullets. No HTML. */
+private fun markdown(text: String): AnnotatedString = buildAnnotatedString {
+    val lines = text.split('\n')
+    var inCode = false
+    lines.forEachIndexed { index, raw ->
+        if (raw.trimStart().startsWith("```")) {
+            inCode = !inCode
+        } else if (inCode) {
+            withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = androidx.compose.ui.graphics.Color(0x22000000))) {
+                append(raw)
+            }
+        } else {
+            var line = raw
+            val heading = line.startsWith("#")
+            line = line.trimStart('#').trim()
+            val bullet = line.startsWith("- ") || line.startsWith("* ")
+            if (bullet) line = "• " + line.drop(2)
+            if (heading) withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = MaterialTheme.typography.titleMedium.fontSize)) { appendInline(line) }
+            else appendInline(line)
+        }
+        if (index != lines.lastIndex) append('\n')
+    }
+}
+
+private fun androidx.compose.ui.text.AnnotatedString.Builder.appendInline(text: String) {
+    var i = 0
+    while (i < text.length) {
+        when {
+            text.startsWith("**", i) -> {
+                val end = text.indexOf("**", i + 2)
+                if (end < 0) { append(text.substring(i)); return }
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(text.substring(i + 2, end)) }
+                i = end + 2
+            }
+            text[i] == '`' -> {
+                val end = text.indexOf('`', i + 1)
+                if (end < 0) { append(text.substring(i)); return }
+                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(text.substring(i + 1, end)) }
+                i = end + 1
+            }
+            else -> { append(text[i]); i++ }
         }
     }
 }

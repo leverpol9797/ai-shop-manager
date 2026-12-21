@@ -1,20 +1,20 @@
 package ir.shopmanager
 
-import android.app.Application
 import android.content.Context
 import androidx.room.Room
+import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.data.local.SettingsRepository
 import ir.shopmanager.data.local.ShopDatabase
 import ir.shopmanager.data.secure.SecretStore
 import ir.shopmanager.data.woo.WooCredentials
 import ir.shopmanager.data.woo.WooRestClient
 import ir.shopmanager.data.woo.WooStore
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /** Composition root: single instance of each dependency, created by hand. */
-class ShopApp : Application() {
+class ShopApp : android.app.Application() {
     lateinit var container: AppContainer
         private set
 
@@ -25,27 +25,24 @@ class ShopApp : Application() {
 }
 
 class AppContainer(context: Context) {
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val secretStore = SecretStore(context)
     val settingsRepository = SettingsRepository(context)
     val database: ShopDatabase = Room.databaseBuilder(context, ShopDatabase::class.java, "shop.db")
+        .addMigrations(ShopDatabase.MIGRATION_1_2)
         .fallbackToDestructiveMigration()
         .build()
 
-    private val _storeUrl = MutableStateFlow("")
-    val storeUrl: StateFlow<String> = _storeUrl.asStateFlow()
-
-    fun updateStoreUrl(url: String) {
-        _storeUrl.value = url
-    }
+    val logger = AppLogger(database.logDao(), appScope)
 
     /**
-     * Builds a Woo client from the current settings + Keystore secrets.
+     * Builds a Woo client from the given URL + Keystore secrets.
      * Returns null when the store is not configured yet.
      */
     fun wooStore(url: String): WooStore? {
         val key = secretStore.get(SecretStore.WOO_CONSUMER_KEY) ?: return null
         val secret = secretStore.get(SecretStore.WOO_CONSUMER_SECRET) ?: return null
         if (url.isBlank()) return null
-        return WooRestClient(WooCredentials(url, key, secret))
+        return WooRestClient(WooCredentials(url, key, secret), logger = logger)
     }
 }

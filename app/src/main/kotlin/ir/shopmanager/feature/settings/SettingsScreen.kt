@@ -91,7 +91,7 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = vm::save) { Text(if (ui.saved) "ذخیره شد ✓" else "ذخیره") }
-                OutlinedButton(onClick = { vm.save(); vm.testConnection() }, enabled = !ui.testing) {
+                OutlinedButton(onClick = vm::testConnectionWithForm, enabled = !ui.testing) {
                     Text(if (ui.testing) "در حال تست…" else "تست اتصال")
                 }
             }
@@ -134,12 +134,27 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
                     value = key,
                     onValueChange = { key = it },
                     label = { Text(if (ui.providerKeySet) "کلید API (ثبت شده است)" else "کلید API") },
+                    supportingText = { Text("فقط کلید را بچسبان؛ فاصله و کاراکترهای نامرئی خودکار پاک می‌شوند.") },
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
                 Spacer(Modifier.height(6.dp))
-                OutlinedButton(onClick = { vm.saveProviderKey(key); key = "" }) { Text("ثبت کلید") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.saveProviderKey(key); key = "" }) { Text("ثبت کلید") }
+                    OutlinedButton(onClick = vm::testProvider, enabled = !ui.providerTesting) {
+                        Text(if (ui.providerTesting) "در حال تست…" else "تست سرویس مدل")
+                    }
+                }
+            }
+        }
+        ui.providerTestMessage?.let { msg ->
+            item {
+                Text(
+                    msg,
+                    color = if (ui.providerTestOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
         }
         item {

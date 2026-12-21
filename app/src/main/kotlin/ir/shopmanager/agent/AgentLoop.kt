@@ -1,5 +1,6 @@
 package ir.shopmanager.agent
 
+import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.data.local.AuditDao
 import ir.shopmanager.data.local.AuditEntry
 import kotlinx.serialization.json.Json
@@ -37,13 +38,17 @@ class ToolExecutor(
     private val gate: ApprovalGate,
     private val audit: AuditDao?,
     private val actor: String = "agent",
+    private val logger: AppLogger? = null,
 ) {
     private val approvedForSession = mutableSetOf<String>()
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun execute(call: ToolCall): ToolResult {
-        val tool = tools[call.name] ?: return ToolResult("ابزار ناشناخته: ${call.name}", true)
+        val tool = tools[call.name] ?: run {
+            logger?.w("Tool", "unknown tool ${call.name}")
+            return ToolResult("ابزار ناشناخته: ${call.name}", true)
+        }
         val args = runCatching { json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrElse { JsonObject(emptyMap()) }
         val argsHash = hash(call.name + args.toString())
         val summary = summarize(args)
@@ -61,6 +66,7 @@ class ToolExecutor(
                         "approved_session"
                     }
                     ApprovalDecision.Deny -> {
+                        logger?.i("Tool", "denied ${tool.name}")
                         record(tool, args, "denied", summary)
                         return ToolResult("کاربر اجرای این ابزار را رد کرد.", true)
                     }
@@ -70,8 +76,12 @@ class ToolExecutor(
             }
         }
 
+        logger?.i("Tool", "run ${tool.name} risk=${tool.risk} approval=$approvalLabel")
         val result = runCatching { tool.execute(args) }
-            .getOrElse { ToolResult("اجرای ابزار با خطا متوقف شد: ${it.message ?: "خطای ناشناخته"}", true) }
+            .getOrElse {
+                logger?.e("Tool", "failed ${tool.name}", it)
+                ToolResult("اجرای ابزار با خطا متوقف شد: ${it.message ?: "خطای ناشناخته"}", true)
+            }
         record(tool, args, if (result.isError) "error" else "ok", summary, approvalLabel)
         return result
     }
@@ -123,7 +133,7 @@ class AgentLoop(
         history: MutableList<ChatMessage>,
         systemPrompt: String,
         onEvent: suspend (ProviderEvent) -> Unit,
-        onToolEvent: suspend (tool: String, summary: String, ok: Boolean) -> Unit,
+        onToolEvent: suspend (tool: String, summary: String, ok: Boolean, result: String) -> Unit,
     ) {
         val specs = tools.toSpecs()
         repeat(maxSteps) {
@@ -142,9 +152,9 @@ class AgentLoop(
             history.add(msg)
             if (msg.toolCalls.isEmpty()) return
             for (call in msg.toolCalls) {
-                onToolEvent(call.name, call.argumentsJson.take(120), true)
+                onToolEvent(call.name, call.argumentsJson.take(120), true, "")
                 val result = executor.execute(call)
-                onToolEvent(call.name, result.content.take(200), !result.isError)
+                onToolEvent(call.name, result.content.take(200), !result.isError, result.content)
                 history.add(ChatMessage(Role.Tool, result.content, toolCallId = call.id))
             }
         }

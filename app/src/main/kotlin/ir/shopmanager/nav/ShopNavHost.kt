@@ -5,6 +5,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingBag
@@ -37,6 +38,7 @@ import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.feature.chat.ChatScreen
 import ir.shopmanager.feature.dashboard.DashboardScreen
 import ir.shopmanager.feature.inventory.InventoryScreen
+import ir.shopmanager.feature.logs.LogsScreen
 import ir.shopmanager.feature.products.ProductsScreen
 import ir.shopmanager.feature.settings.SettingsScreen
 import kotlinx.coroutines.launch
@@ -46,6 +48,7 @@ enum class Dest(val route: String, val labelFa: String, val icon: ImageVector) {
     Products("products", "محصولات", Icons.Filled.ShoppingBag),
     Inventory("inventory", "استعلام موجودی", Icons.Filled.Inventory2),
     Chat("chat", "دستیار", Icons.AutoMirrored.Filled.Chat),
+    Logs("logs", "لاگ", Icons.Filled.Terminal),
     Settings("settings", "تنظیمات", Icons.Filled.Settings),
 }
 
@@ -113,6 +116,7 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                 composable(Dest.Products.route) { ProductsScreen(container, settings) }
                 composable(Dest.Inventory.route) { InventoryScreen(container, settings) }
                 composable(Dest.Chat.route) { ChatScreen(container, settings) }
+                composable(Dest.Logs.route) { LogsScreen(container) }
                 composable(Dest.Settings.route) { SettingsScreen(container, settings) }
             }
         }

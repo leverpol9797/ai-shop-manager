@@ -1,6 +1,7 @@
 package ir.shopmanager.data.woo
 
 import ir.shopmanager.core.common.AppError
+import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.Outcome
 import ir.shopmanager.core.model.OrderSummary
 import ir.shopmanager.core.model.Product
@@ -71,6 +72,7 @@ data class WooCredentials(val baseUrl: String, val consumerKey: String, val cons
 class WooRestClient(
     private val credentials: WooCredentials,
     private val client: OkHttpClient = defaultClient(),
+    private val logger: AppLogger? = null,
 ) : WooStore {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -158,8 +160,10 @@ class WooRestClient(
             .header("User-Agent", "ShopManager-Android/0.1")
             .get()
             .build()
+        logger?.d("Woo", "GET ${url.encodedPath} ${url.query}")
         try {
             client.newCall(request).execute().use { response ->
+                logger?.d("Woo", "GET ${url.encodedPath} -> ${response.code}")
                 val text = response.body?.string().orEmpty()
                 when (response.code) {
                     200, 201 -> try {
@@ -176,10 +180,13 @@ class WooRestClient(
                 }
             }
         } catch (e: SocketTimeoutException) {
+            logger?.w("Woo", "Timeout on ${url.host}")
             Outcome.Err(AppError.Timeout())
         } catch (e: UnknownHostException) {
+            logger?.w("Woo", "Unknown host ${url.host}")
             Outcome.Err(AppError.Network("آدرس فروشگاه پیدا نشد."))
         } catch (e: IOException) {
+            logger?.e("Woo", "I/O error on ${url.host}", e)
             Outcome.Err(AppError.Network())
         }
     }

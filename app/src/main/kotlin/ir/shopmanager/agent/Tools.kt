@@ -10,6 +10,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import kotlinx.datetime.toLocalDateTime
 
 /** Risk level decides whether the agent may run a tool without the user seeing it first. */
 enum class RiskLevel { Low, Medium, High, Critical }
@@ -123,7 +124,135 @@ class DemoHighRiskTool : AgentTool {
 
 fun List<AgentTool>.toSpecs(): List<ToolSpec> = map { ToolSpec(it.name, it.description, it.parameters) }
 
-fun buildShopTools(container: AppContainer, storeUrl: String, currency: String): List<AgentTool> {
-    val store = container.wooStore(storeUrl) ?: return listOf(DemoHighRiskTool())
-    return ShopTools(store, currency).all() + DemoHighRiskTool()
+/** Tools that do not need the store, so the agent stays useful before the site is configured. */
+class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
+    fun all(): List<AgentTool> = listOf(CurrentTimeTool(), CalculatorTool(), auditReader?.let { AuditTool(it) } ?: AuditPlaceholderTool())
+
+    private class CurrentTimeTool : AgentTool {
+        override val name = "general.current_time"
+        override val description = "تاریخ و ساعت فعلی سیستم (شمسی و میلادی). فقط خواندن."
+        override val risk = RiskLevel.Low
+        override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
+        override suspend fun execute(args: JsonObject): ToolResult {
+            val now = kotlinx.datetime.Clock.System.now()
+            val zone = kotlinx.datetime.TimeZone.currentSystemDefault()
+            val local = now.toLocalDateTime(zone)
+            val jalali = ir.shopmanager.core.common.JalaliDate.fromInstant(now, zone)
+            return ToolResult("میلادی: ${local.date} ${local.hour}:${local.minute} | شمسی: $jalali | منطقه: ${zone.id}")
+        }
+    }
+
+    private class CalculatorTool : AgentTool {
+        override val name = "general.calculate"
+        override val description = "محاسبهٔ عبارت ریاضی ساده مثل 120000*3 یا (45000+15000)/2."
+        override val risk = RiskLevel.Low
+        override val parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("expression") { put("type", "string"); put("description", "عبارت ریاضی") }
+            }
+            putJsonArray("required") { add(JsonPrimitive("expression")) }
+        }
+        override suspend fun execute(args: JsonObject): ToolResult {
+            val expr = args["expression"]?.jsonPrimitive?.content ?: return ToolResult("پارامتر expression لازم است.", true)
+            val result = SafeMath.evaluate(expr)
+            return if (result == null) ToolResult("عبارت معتبر نیست: $expr", true) else ToolResult("$expr = $result")
+        }
+    }
+
+    private class AuditTool(private val reader: suspend () -> String) : AgentTool {
+        override val name = "audit.recent"
+        override val description = "آخرین رویدادهای ثبت‌شده در گزارش داخلی اپ. فقط خواندن."
+        override val risk = RiskLevel.Low
+        override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
+        override suspend fun execute(args: JsonObject): ToolResult = ToolResult(reader())
+    }
+
+    private class AuditPlaceholderTool : AgentTool {
+        override val name = "audit.recent"
+        override val description = "گزارش داخلی اپ (در این محیط قابل خواندن نیست)."
+        override val risk = RiskLevel.Low
+        override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
+        override suspend fun execute(args: JsonObject): ToolResult = ToolResult("گزارش رویدادها در صفحه لاگ اپ قابل مشاهده است.")
+    }
+}
+
+fun buildAgentTools(container: AppContainer, storeUrl: String, currency: String): List<AgentTool> {
+    val general = GeneralTools().all()
+    val store = container.wooStore(storeUrl) ?: return general
+    return ShopTools(store, currency).all().filter { it.name != "audit.recent" } + general + DemoHighRiskTool()
+}
+
+/** Tiny recursive-descent arithmetic evaluator: no scripting engine, no code execution. */
+object SafeMath {
+    fun evaluate(input: String): Double? = try {
+        val tokens = tokenize(input) ?: return null
+        val parser = Parser(tokens)
+        val value = parser.expression()
+        if (parser.pos != tokens.size) null else value
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun tokenize(input: String): List<String>? {
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < input.length) {
+            val c = input[i]
+            when {
+                c.isWhitespace() -> i++
+                c.isDigit() || c == '.' -> {
+                    val start = i
+                    while (i < input.length && (input[i].isDigit() || input[i] == '.')) i++
+                    out.add(input.substring(start, i))
+                }
+                c in "+-*/()%" -> { out.add(c.toString()); i++ }
+                c == '×' -> { out.add("*"); i++ }
+                c == '÷' -> { out.add("/"); i++ }
+                c == '،' || c == ',' -> i++
+                else -> return null
+            }
+        }
+        return out
+    }
+
+    private class Parser(val tokens: List<String>) {
+        var pos = 0
+        fun expression(): Double {
+            var value = term()
+            while (pos < tokens.size && (tokens[pos] == "+" || tokens[pos] == "-")) {
+                val op = tokens[pos++]
+                val rhs = term()
+                value = if (op == "+") value + rhs else value - rhs
+            }
+            return value
+        }
+
+        fun term(): Double {
+            var value = factor()
+            while (pos < tokens.size && (tokens[pos] == "*" || tokens[pos] == "/" || tokens[pos] == "%")) {
+                val op = tokens[pos++]
+                val rhs = factor()
+                value = when (op) {
+                    "*" -> value * rhs
+                    "/" -> if (rhs == 0.0) throw ArithmeticException("divide by zero") else value / rhs
+                    else -> value % rhs
+                }
+            }
+            return value
+        }
+
+        fun factor(): Double {
+            if (pos >= tokens.size) throw IllegalArgumentException("unexpected end")
+            val token = tokens[pos++]
+            if (token == "-") return -factor()
+            if (token == "(") {
+                val value = expression()
+                if (pos >= tokens.size || tokens[pos] != ")") throw IllegalArgumentException("missing )")
+                pos++
+                return value
+            }
+            return token.toDouble()
+        }
+    }
 }

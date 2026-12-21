@@ -17,6 +17,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import ir.shopmanager.core.common.AppLogger
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +55,7 @@ data class ToolSpec(
  * Base URL is user-configurable; the key is passed per call from the Keystore.
  */
 class OpenAiCompatibleClient(
+    private val logger: AppLogger? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
@@ -61,6 +63,39 @@ class OpenAiCompatibleClient(
         .build(),
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    /** One tiny non-streaming request to distinguish bad key, bad URL, bad model and quota errors. */
+    suspend fun probe(baseUrl: String, apiKey: String, model: String): ProviderEvent = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val url = baseUrl.trim().trimEnd('/') + "/chat/completions"
+        if (!url.startsWith("https://")) return@withContext ProviderEvent.Failed("آدرس سرویس مدل باید https باشد.")
+        if (apiKey.isBlank()) return@withContext ProviderEvent.Failed("کلید API خالی است.")
+        logger?.i("Agent", "probe model=$model keyLen=${apiKey.length} keyPrefix=${apiKey.take(3)}")
+        val payload = buildJsonObject {
+            put("model", model)
+            put("max_tokens", 8)
+            putJsonArray("messages") { add(buildJsonObject { put("role", "user"); put("content", "سلام") }) }
+        }
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    logger?.i("Agent", "probe ok")
+                    ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, "اتصال سرویس مدل برقرار است."))
+                } else {
+                    logger?.e("Agent", "probe HTTP ${response.code}: ${body.take(300)}")
+                    ProviderEvent.Failed(httpErrorMessage(response.code, body) + " (HTTP ${response.code})")
+                }
+            }
+        } catch (e: IOException) {
+            logger?.e("Agent", "probe I/O error", e)
+            ProviderEvent.Failed("اتصال برقرار نشد: ${e.message ?: "خطای شبکه"}")
+        }
+    }
 
     fun chat(
         baseUrl: String,
@@ -96,6 +131,7 @@ class OpenAiCompatibleClient(
                 put("tool_choice", "auto")
             }
         }
+        logger?.i("Agent", "chat model=$model tools=${tools.size} history=${messages.size}")
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $apiKey")
@@ -109,6 +145,7 @@ class OpenAiCompatibleClient(
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     val err = response.body?.string().orEmpty().take(400)
+                    logger?.e("Agent", "provider HTTP ${response.code}: $err")
                     emit(ProviderEvent.Failed(httpErrorMessage(response.code, err)))
                     return@use
                 }
@@ -137,6 +174,7 @@ class OpenAiCompatibleClient(
             }
             emit(ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, text.toString(), finalCalls)))
         } catch (e: IOException) {
+            logger?.e("Agent", "provider I/O error", e)
             emit(ProviderEvent.Failed("اتصال به سرویس مدل برقرار نشد: ${e.message ?: "خطای شبکه"}"))
         }
     }.flowOn(Dispatchers.IO)
