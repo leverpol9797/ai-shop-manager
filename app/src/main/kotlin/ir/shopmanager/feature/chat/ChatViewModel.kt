@@ -43,6 +43,7 @@ data class ChatUi(
     val running: Boolean = false,
     val pendingApproval: PendingApproval? = null,
     val notConfigured: Boolean = false,
+    val availableModels: List<String> = emptyList(),
 )
 
 class ChatViewModel(
@@ -52,6 +53,25 @@ class ChatViewModel(
 
     var settings: ShopSettings = initialSettings
         set(value) { field = value }
+
+    /** The model chosen in the chat dropdown; falls back to the one saved in settings. */
+    private val _selectedModel = MutableStateFlow(initialSettings.providerModel)
+    val selectedModel: StateFlow<String> = _selectedModel.asStateFlow()
+
+    fun selectModel(model: String) {
+        _selectedModel.value = model
+    }
+
+    fun fetchModels() {
+        val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
+        viewModelScope.launch {
+            when (val r = OpenAiCompatibleClient(container.logger).listModels(settings.providerBaseUrl, apiKey)) {
+                is ir.shopmanager.core.common.Outcome.Ok -> _ui.value = _ui.value.copy(availableModels = r.value)
+                is ir.shopmanager.core.common.Outcome.Err ->
+                    appendLine(ChatLine("دریافت مدل‌ها: ${r.error.messageFa}", ChatLine.Kind.Error))
+            }
+        }
+    }
 
     private val _ui = MutableStateFlow(ChatUi(sessionId = newSessionId()))
     val ui: StateFlow<ChatUi> = _ui.asStateFlow()
@@ -76,6 +96,7 @@ class ChatViewModel(
                 _ui.value = _ui.value.copy(sessions = sessions)
             }
         }
+        viewModelScope.launch { fetchModels() }
     }
 
     private fun newSessionId() = "s-" + UUID.randomUUID().toString().take(13)
@@ -151,7 +172,7 @@ class ChatViewModel(
             val loop = AgentLoop(provider, executor, tools)
             var failed = false
             loop.run(
-                config = AgentLoop.Config(settings.providerBaseUrl, apiKey, settings.providerModel),
+                config = AgentLoop.Config(settings.providerBaseUrl, apiKey, _selectedModel.value),
                 history = history,
                 systemPrompt = systemPrompt,
                 onEvent = { ev ->

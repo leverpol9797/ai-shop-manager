@@ -34,6 +34,9 @@ data class SettingsUi(
     val testMessage: String? = null,
     val testOk: Boolean = false,
     val providerTesting: Boolean = false,
+    val availableModels: List<String> = emptyList(),
+    val fetchingModels: Boolean = false,
+    val modelsMessage: String? = null,
     val providerTestMessage: String? = null,
     val providerTestOk: Boolean = false,
     val saved: Boolean = false,
@@ -114,6 +117,27 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
         container.secretStore.put(SecretStore.PROVIDER_API_KEY, clean)
         container.logger.i("Settings", "provider key saved len=${clean.length}")
         _ui.value = _ui.value.copy(providerKeySet = true, providerTestMessage = null)
+    }
+
+    fun fetchModels() {
+        val u = _ui.value
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(fetchingModels = true, modelsMessage = null)
+            val key = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
+            when (val r = OpenAiCompatibleClient(container.logger).listModels(u.providerBaseUrl, key)) {
+                is Outcome.Ok -> _ui.value = _ui.value.copy(
+                    fetchingModels = false, availableModels = r.value,
+                    modelsMessage = "${r.value.size} مدل دریافت شد.",
+                )
+                is Outcome.Err -> _ui.value = _ui.value.copy(
+                    fetchingModels = false, modelsMessage = r.error.messageFa,
+                )
+            }
+        }
+    }
+
+    fun selectModel(model: String) {
+        _ui.value = _ui.value.copy(providerModel = model)
     }
 
     fun testProvider() {

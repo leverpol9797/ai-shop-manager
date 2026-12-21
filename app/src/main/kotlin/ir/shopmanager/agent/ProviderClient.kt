@@ -14,10 +14,13 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import ir.shopmanager.core.common.AppLogger
+import ir.shopmanager.core.common.AppError
+import ir.shopmanager.core.common.Outcome
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -64,10 +67,39 @@ class OpenAiCompatibleClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
+    /**
+     * Fetches the model list from an OpenAI-compatible `{base}/models` endpoint.
+     * Both http and https are accepted; http is meant for local relays on the same network.
+     */
+    suspend fun listModels(baseUrl: String, apiKey: String): Outcome<List<String>> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val endpoint = endpoint(baseUrl, "models") ?: return@withContext Outcome.Err(AppError.InvalidUrl())
+        logger?.i("Agent", "list models from ${endpoint.host}")
+        val request = Request.Builder()
+            .url(endpoint)
+            .header("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    logger?.e("Agent", "models HTTP ${response.code}")
+                    return@withContext Outcome.Err(httpError(response.code))
+                }
+                val data = runCatching { json.parseToJsonElement(body).jsonObject["data"]?.jsonArray }.getOrNull()
+                    ?: return@withContext Outcome.Err(AppError.Parse())
+                val names = data.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }.distinct().sorted()
+                if (names.isEmpty()) Outcome.Err(AppError.NotFound("فهرست مدل‌ها خالی بود.")) else Outcome.Ok(names)
+            }
+        } catch (e: IOException) {
+            logger?.e("Agent", "models I/O error", e)
+            Outcome.Err(AppError.Network())
+        }
+    }
+
     /** One tiny non-streaming request to distinguish bad key, bad URL, bad model and quota errors. */
     suspend fun probe(baseUrl: String, apiKey: String, model: String): ProviderEvent = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val url = baseUrl.trim().trimEnd('/') + "/chat/completions"
-        if (!url.startsWith("https://")) return@withContext ProviderEvent.Failed("آدرس سرویس مدل باید https باشد.")
+        val url = endpoint(baseUrl, "chat/completions")?.toString() ?: return@withContext ProviderEvent.Failed("آدرس سرویس مدل معتبر نیست.")
         if (apiKey.isBlank()) return@withContext ProviderEvent.Failed("کلید API خالی است.")
         logger?.i("Agent", "probe model=$model keyLen=${apiKey.length} keyPrefix=${apiKey.take(3)}")
         val payload = buildJsonObject {
@@ -105,9 +137,8 @@ class OpenAiCompatibleClient(
         tools: List<ToolSpec>,
         temperature: Double = 0.3,
     ): Flow<ProviderEvent> = flow {
-        val url = baseUrl.trim().trimEnd('/') + "/chat/completions"
-        if (!url.startsWith("https://")) {
-            emit(ProviderEvent.Failed("آدرس سرویس مدل باید https باشد."))
+        val url = endpoint(baseUrl, "chat/completions")?.toString() ?: run {
+            emit(ProviderEvent.Failed("آدرس سرویس مدل معتبر نیست."))
             return@flow
         }
         val payload = buildJsonObject {
@@ -186,6 +217,25 @@ class OpenAiCompatibleClient(
         val fn = node["function"]?.jsonObject
         fn?.get("name")?.jsonPrimitive?.contentOrNull?.let { call.name = it }
         fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { call.args.append(it) }
+    }
+
+    /** Joins base URL and path; accepts http/https, normalizes a missing scheme to https. */
+    private fun endpoint(baseUrl: String, path: String): okhttp3.HttpUrl? {
+        val raw = baseUrl.trim().trimEnd('/')
+        if (raw.isEmpty()) return null
+        val withScheme = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+        val base = withScheme.toHttpUrlOrNull() ?: return null
+        if (base.scheme == "http") logger?.w("Agent", "plain http endpoint for model service: ${base.host}")
+        return base.newBuilder().addPathSegments(base.encodedPath.trim('/')).addPathSegments(path).build()
+    }
+
+    private fun httpError(code: Int): AppError = when (code) {
+        401 -> AppError.Unauthorized("کلید API سرویس مدل نامعتبر است.")
+        403 -> AppError.Forbidden("دسترسی سرویس مدل به این درخواست مجاز نیست.")
+        404 -> AppError.NotFound("مدل یا آدرس سرویس پیدا نشد. Base URL و نام مدل را بررسی کن.")
+        429 -> AppError.RateLimited("محدودیت درخواست یا اعتبار حساب سرویس مدل.")
+        in 500..599 -> AppError.Server(code, "خطای سرور سرویس مدل ($code).")
+        else -> AppError.Server(code, "خطای سرویس مدل ($code).")
     }
 
     private fun httpErrorMessage(code: Int, body: String): String = when (code) {

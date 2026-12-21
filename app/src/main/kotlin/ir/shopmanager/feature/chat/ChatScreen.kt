@@ -19,6 +19,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
@@ -62,8 +64,10 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     // Settings may change while the chat stays in the back stack: refresh without recreating the VM.
     androidx.compose.runtime.LaunchedEffect(settings) { vm.settings = settings }
     val ui by vm.ui.collectAsStateWithLifecycle()
+    val selectedModel by vm.selectedModel.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var historyOpen by rememberSaveable { mutableStateOf(false) }
+    var modelMenuOpen by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(ui.lines.size, ui.streaming) {
@@ -82,11 +86,6 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 "دستیار",
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
-            )
-            Text(
-                settings.providerModel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
@@ -113,7 +112,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 itemsIndexed(ui.lines) { _, line -> Bubble(line.text, line.kind) }
                 if (ui.streaming.isNotEmpty()) item { Bubble(ui.streaming, ChatLine.Kind.Assistant, streaming = true) }
             }
-            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.Bottom) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
@@ -129,6 +128,36 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "ارسال")
                     }
                 }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    TextButton(onClick = { modelMenuOpen = true }, enabled = !ui.running) {
+                        Text(selectedModel, maxLines = 1)
+                        Icon(
+                            if (modelMenuOpen) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = "انتخاب مدل",
+                        )
+                    }
+                    DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+                        if (ui.availableModels.isEmpty()) {
+                            DropdownMenuItem(text = { Text("در تنظیمات «دریافت مدل‌ها» را بزن") }, onClick = { modelMenuOpen = false })
+                        }
+                        ui.availableModels.forEach { model ->
+                            DropdownMenuItem(
+                                text = { Text(model) },
+                                onClick = { vm.selectModel(model); modelMenuOpen = false },
+                                trailingIcon = if (model == selectedModel) {
+                                    { Text("✓", color = MaterialTheme.colorScheme.primary) }
+                                } else null,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    "${ui.availableModels.size} مدل",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

@@ -119,13 +119,31 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
             )
         }
         item {
-            OutlinedTextField(
-                value = ui.providerModel,
-                onValueChange = { v -> vm.update { copy(providerModel = v) } },
-                label = { Text("نام مدل") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = ui.providerModel,
+                    onValueChange = { v -> vm.update { copy(providerModel = v) } },
+                    label = { Text("نام مدل") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+                OutlinedButton(onClick = vm::fetchModels, enabled = !ui.fetchingModels) {
+                    Text(if (ui.fetchingModels) "…" else "دریافت مدل‌ها")
+                }
+            }
+        }
+        ui.modelsMessage?.let { msg ->
+            item { Text(msg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+        if (ui.availableModels.isNotEmpty()) {
+            item {
+                Text("انتخاب سریع مدل", style = MaterialTheme.typography.labelLarge)
+                FlowChips(
+                    items = ui.availableModels,
+                    selected = ui.providerModel,
+                    onSelect = vm::selectModel,
+                )
+            }
         }
         item {
             var key by rememberSaveable { mutableStateOf("") }
@@ -236,6 +254,18 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
                     Text(entry.argsSummary, style = MaterialTheme.typography.labelSmall)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FlowChips(items: List<String>, selected: String, onSelect: (String) -> Unit) {
+    androidx.compose.foundation.layout.FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        items.forEach { model ->
+            FilterChip(selected = model == selected, onClick = { onSelect(model) }, label = { Text(model) })
         }
     }
 }
