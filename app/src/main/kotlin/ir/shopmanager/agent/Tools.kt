@@ -39,7 +39,7 @@ class ShopTools(private val store: WooStore, private val currency: String) {
             putJsonObject("properties") {
                 putJsonObject("query") { put("type", "string"); put("description", "عبارت جستجو") }
             }
-            putJsonArray("required") { add(jsonPrimitive("query")) }
+            putJsonArray("required") { add(JsonPrimitive("query")) }
         }
 
         override suspend fun execute(args: JsonObject): ToolResult {
@@ -64,7 +64,7 @@ class ShopTools(private val store: WooStore, private val currency: String) {
             putJsonObject("properties") {
                 putJsonObject("sku") { put("type", "string"); put("description", "SKU دقیق محصول") }
             }
-            putJsonArray("required") { add(jsonPrimitive("sku")) }
+            putJsonArray("required") { add(JsonPrimitive("sku")) }
         }
 
         override suspend fun execute(args: JsonObject): ToolResult {
