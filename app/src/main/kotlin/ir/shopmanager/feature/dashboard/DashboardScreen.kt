@@ -53,7 +53,7 @@ fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
         DashboardViewModel(container, settings.storeUrl)
     }
     val ui by vm.ui.collectAsStateWithLifecycle()
-    var rangeDays by androidx.compose.runtime.rememberSaveable { androidx.compose.runtime.mutableIntStateOf(0) }
+    var rangeDays by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(0) }
     val currency = if (settings.currency.isBlank()) "IRT" else settings.currency
     var selectedOrder by remember { mutableStateOf<OrderSummary?>(null) }
 

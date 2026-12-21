@@ -58,7 +58,7 @@ fun OrderDetailSheet(
 
             DetailRow("تاریخ ثبت", jalaliOrRaw(order.dateCreated))
             DetailRow("تعداد اقلام", order.itemsCount.toPersianDigits())
-            DetailRow("شناسه سفارش", order.id.toString().toPersianDigits())
+            DetailRow("شناسه سفارش", order.id.toPersianDigits())
 
             HorizontalDivider()
 
