@@ -227,7 +227,8 @@ class OpenAiCompatibleClient(
         val withScheme = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
         val base = withScheme.toHttpUrlOrNull() ?: return null
         if (base.scheme == "http") logger?.w("Agent", "plain http endpoint for model service: ${base.host}")
-        return base.newBuilder().addPathSegments(base.encodedPath.trim('/')).addPathSegments(path).build()
+        // Keep whatever path the user configured (e.g. /v1) and append only the endpoint path.
+        return base.newBuilder().addPathSegments(path).build()
     }
 
     private fun httpError(code: Int): AppError = when (code) {

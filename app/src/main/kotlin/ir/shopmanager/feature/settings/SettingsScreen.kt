@@ -152,7 +152,9 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
                     value = key,
                     onValueChange = { key = it },
                     label = { Text(if (ui.providerKeySet) "کلید API (ثبت شده است)" else "کلید API") },
-                    supportingText = { Text("فقط کلید را بچسبان؛ فاصله و کاراکترهای نامرئی خودکار پاک می‌شوند.") },
+                    supportingText = {
+                        Text("فقط کلید را بچسبان؛ فاصله و کاراکترهای نامرئی خودکار پاک می‌شوند. کلیدهای کوتاه معمولاً ناقص کپی شده‌اند.")
+                    },
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
