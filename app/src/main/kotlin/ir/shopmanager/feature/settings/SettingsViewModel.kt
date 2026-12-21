@@ -104,7 +104,6 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             if (u.consumerSecret.isNotBlank() && u.consumerSecret != "••••••••") {
                 container.secretStore.put(SecretStore.WOO_CONSUMER_SECRET, u.consumerSecret.trim())
             }
-            container.updateStoreUrl(u.storeUrl)
             _ui.value = _ui.value.copy(saved = true)
         }
     }

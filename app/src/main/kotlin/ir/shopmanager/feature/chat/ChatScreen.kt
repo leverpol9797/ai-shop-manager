@@ -214,7 +214,7 @@ private fun Bubble(text: String, kind: ChatLine.Kind, streaming: Boolean = false
                     Text("ابزار", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 Text(
-                    text = markdown(text) + if (streaming) " ▌" else "",
+                    text = markdown(text, headingSize = MaterialTheme.typography.titleMedium.fontSize) + if (streaming) " ▌" else "",
                     color = fg,
                     style = MaterialTheme.typography.bodyLarge,
                 )
@@ -224,7 +224,7 @@ private fun Bubble(text: String, kind: ChatLine.Kind, streaming: Boolean = false
 }
 
 /** Small, safe Markdown subset: ```code```, **bold**, `inline`, headings and bullets. No HTML. */
-private fun markdown(text: String): AnnotatedString = buildAnnotatedString {
+private fun markdown(text: String, headingSize: androidx.compose.ui.unit.TextUnit): AnnotatedString = buildAnnotatedString {
     val lines = text.split('\n')
     var inCode = false
     lines.forEachIndexed { index, raw ->
@@ -240,7 +240,7 @@ private fun markdown(text: String): AnnotatedString = buildAnnotatedString {
             line = line.trimStart('#').trim()
             val bullet = line.startsWith("- ") || line.startsWith("* ")
             if (bullet) line = "• " + line.drop(2)
-            if (heading) withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = MaterialTheme.typography.titleMedium.fontSize)) { appendInline(line) }
+            if (heading) withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = headingSize)) { appendInline(line) }
             else appendInline(line)
         }
         if (index != lines.lastIndex) append('\n')
