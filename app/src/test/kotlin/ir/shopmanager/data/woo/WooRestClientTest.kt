@@ -30,10 +30,10 @@ class WooRestClientTest {
     )
 
     @Test
-    fun `rejects plain http store urls`() {
-        val creds = WooCredentials("http://shop.example.com", "ck", "cs")
-        // http is upgraded to https, so a URL is produced, but a non-https scheme is never used as-is
-        assertEquals("https", creds.normalizedBase()?.scheme)
+    fun `upgrades plain http for real stores but keeps loopback`() {
+        assertEquals("https", WooCredentials("http://shop.example.com", "ck", "cs").normalizedBase()?.scheme)
+        assertEquals("https", WooCredentials("shop.example.com", "ck", "cs").normalizedBase()?.scheme)
+        assertEquals("http", WooCredentials("http://localhost:8080", "ck", "cs").normalizedBase()?.scheme)
     }
 
     @Test

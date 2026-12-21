@@ -45,17 +45,25 @@ interface WooStore {
 
 /** Credentials live only in memory for the duration of a request; they come from the Keystore. */
 data class WooCredentials(val baseUrl: String, val consumerKey: String, val consumerSecret: String) {
-    /** Accepts "shop.example.com", "https://shop.example.com" or a full wp-json URL. Always HTTPS. */
+    /**
+     * Accepts "shop.example.com", "https://shop.example.com" or a full wp-json URL.
+     * Real stores are HTTPS only; plain HTTP is tolerated solely for loopback hosts (local tests).
+     */
     fun normalizedBase(): HttpUrl? {
         val trimmed = baseUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return null
+        val hasScheme = trimmed.startsWith("http://") || trimmed.startsWith("https://")
         val candidate = when {
-            trimmed.startsWith("http://") -> "https://" + trimmed.removePrefix("http://")
+            trimmed.startsWith("http://") -> trimmed
             trimmed.startsWith("https://") -> trimmed
             else -> "https://$trimmed"
         }
         val url = candidate.toHttpUrlOrNull() ?: return null
-        if (url.scheme != "https") return null
+        val loopback = url.host in setOf("localhost", "127.0.0.1", "::1")
+        if (url.scheme == "http" && !loopback) {
+            return url.newBuilder().scheme("https").build()
+        }
+        if (url.scheme != "https" && !(url.scheme == "http" && loopback && hasScheme)) return null
         return url
     }
 }
