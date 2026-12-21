@@ -1,0 +1,118 @@
+package ir.shopmanager.nav
+
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import ir.shopmanager.AppContainer
+import ir.shopmanager.data.local.ShopSettings
+import ir.shopmanager.feature.chat.ChatScreen
+import ir.shopmanager.feature.dashboard.DashboardScreen
+import ir.shopmanager.feature.inventory.InventoryScreen
+import ir.shopmanager.feature.products.ProductsScreen
+import ir.shopmanager.feature.settings.SettingsScreen
+import kotlinx.coroutines.launch
+
+enum class Dest(val route: String, val labelFa: String, val icon: ImageVector) {
+    Dashboard("dashboard", "داشبورد", Icons.Filled.Dashboard),
+    Products("products", "محصولات", Icons.Filled.ShoppingBag),
+    Inventory("inventory", "استعلام موجودی", Icons.Filled.Inventory2),
+    Chat("chat", "دستیار", Icons.AutoMirrored.Filled.Chat),
+    Settings("settings", "تنظیمات", Icons.Filled.Settings),
+}
+
+@Composable
+fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
+    val navController: NavHostController = rememberNavController()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val backStack by navController.currentBackStackEntryAsState()
+    val current = Dest.entries.firstOrNull { it.route == backStack?.destination?.route } ?: Dest.Dashboard
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet {
+                Text(
+                    text = "مدیر فروشگاه",
+                    style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(20.dp),
+                )
+                Text(
+                    text = settings.storeName.ifBlank { "فروشگاهی متصل نشده" },
+                    style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                Dest.entries.forEach { dest ->
+                    NavigationDrawerItem(
+                        label = { Text(dest.labelFa) },
+                        selected = dest == current,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            navController.navigate(dest.route) {
+                                popUpTo(navController.graph.startDestinationId) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                        icon = { Icon(dest.icon, contentDescription = null) },
+                        modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
+                    )
+                }
+            }
+        },
+    ) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text(current.labelFa) },
+                    navigationIcon = {
+                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Icon(Icons.Filled.Menu, contentDescription = "منو")
+                        }
+                    },
+                )
+            },
+        ) { padding ->
+            NavHost(
+                navController = navController,
+                startDestination = Dest.Dashboard.route,
+                modifier = Modifier.padding(padding),
+            ) {
+                composable(Dest.Dashboard.route) { DashboardScreen(container, settings) }
+                composable(Dest.Products.route) { ProductsScreen(container, settings) }
+                composable(Dest.Inventory.route) { InventoryScreen(container, settings) }
+                composable(Dest.Chat.route) { ChatScreen(container, settings) }
+                composable(Dest.Settings.route) { SettingsScreen(container, settings) }
+            }
+        }
+    }
+}

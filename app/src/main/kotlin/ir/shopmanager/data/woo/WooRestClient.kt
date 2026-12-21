@@ -1,0 +1,219 @@
+package ir.shopmanager.data.woo
+
+import ir.shopmanager.core.common.AppError
+import ir.shopmanager.core.common.Outcome
+import ir.shopmanager.core.model.OrderSummary
+import ir.shopmanager.core.model.Product
+import ir.shopmanager.core.model.SalesReport
+import ir.shopmanager.core.model.StockStatus
+import ir.shopmanager.core.model.StoreInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Direct WooCommerce REST client (wc/v3). Forms and buttons use this path, never the LLM.
+ * The Agent reaches the same operations through tools wrapping this interface.
+ */
+interface WooStore {
+    suspend fun testConnection(): Outcome<StoreInfo>
+    suspend fun salesReport(): Outcome<SalesReport>
+    suspend fun recentOrders(limit: Int = 10): Outcome<List<OrderSummary>>
+    suspend fun searchProducts(query: String, limit: Int = 20): Outcome<List<Product>>
+    suspend fun lowStockProducts(threshold: Int = 3, limit: Int = 10): Outcome<List<Product>>
+    suspend fun productBySku(sku: String): Outcome<Product?>
+    suspend fun product(id: Long): Outcome<Product>
+}
+
+/** Credentials live only in memory for the duration of a request; they come from the Keystore. */
+data class WooCredentials(val baseUrl: String, val consumerKey: String, val consumerSecret: String) {
+    /** Accepts "shop.example.com", "https://shop.example.com" or a full wp-json URL. Always HTTPS. */
+    fun normalizedBase(): HttpUrl? {
+        val trimmed = baseUrl.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return null
+        val candidate = when {
+            trimmed.startsWith("http://") -> "https://" + trimmed.removePrefix("http://")
+            trimmed.startsWith("https://") -> trimmed
+            else -> "https://$trimmed"
+        }
+        val url = candidate.toHttpUrlOrNull() ?: return null
+        if (url.scheme != "https") return null
+        return url
+    }
+}
+
+class WooRestClient(
+    private val credentials: WooCredentials,
+    private val client: OkHttpClient = defaultClient(),
+) : WooStore {
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    override suspend fun testConnection(): Outcome<StoreInfo> = get("/wp-json/wc/v3/system_status") { body ->
+        val root = body.jsonObject
+        val store = root["settings"]?.jsonObject
+        val currency = store?.get("currency")?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull ?: "IRR"
+        val name = store?.get("title")?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull
+            ?: credentials.normalizedBase()?.host ?: ""
+        StoreInfo(
+            name = name,
+            url = credentials.normalizedBase()?.toString() ?: credentials.baseUrl,
+            currency = currency,
+            wcVersion = root["environment"]?.jsonObject?.get("version")?.jsonPrimitive?.contentOrNull ?: "?",
+        )
+    }
+
+    override suspend fun salesReport(): Outcome<SalesReport> = get("/wp-json/wc/v3/reports/sales") { body ->
+        val totals = if (body is JsonArray) body.firstOrNull()?.jsonObject ?: JsonObject(emptyMap()) else body.jsonObject
+        SalesReport(
+            totalSales = totals["total_sales"]?.jsonPrimitive?.contentOrNull ?: "0",
+            netSales = totals["net_sales"]?.jsonPrimitive?.contentOrNull ?: "0",
+            totalOrders = totals["total_orders"]?.jsonPrimitive?.intOrNull ?: 0,
+            currency = "",
+        )
+    }
+
+    override suspend fun recentOrders(limit: Int): Outcome<List<OrderSummary>> =
+        get("/wp-json/wc/v3/orders", mapOf("per_page" to limit.toString(), "orderby" to "date", "order" to "desc")) { body ->
+            body.jsonArray.map { it.jsonObject.toOrderSummary() }
+        }
+
+    override suspend fun searchProducts(query: String, limit: Int): Outcome<List<Product>> =
+        get(
+            "/wp-json/wc/v3/products",
+            mapOf("search" to query, "per_page" to limit.toString(), "status" to "any"),
+        ) { body -> body.jsonArray.map { it.jsonObject.toProduct() } }
+
+    override suspend fun lowStockProducts(threshold: Int, limit: Int): Outcome<List<Product>> =
+        get(
+            "/wp-json/wc/v3/products",
+            mapOf("stock_status" to "instock", "per_page" to "100", "orderby" to "id", "order" to "asc"),
+        ) { body ->
+            body.jsonArray.map { it.jsonObject.toProduct() }
+                .filter { it.manageStock && (it.stockQuantity ?: Int.MAX_VALUE) <= threshold }
+                .sortedBy { it.stockQuantity ?: Int.MAX_VALUE }
+                .take(limit)
+        }
+
+    override suspend fun productBySku(sku: String): Outcome<Product?> {
+        val clean = sku.trim()
+        if (clean.isEmpty()) return Outcome.Ok(null)
+        return get("/wp-json/wc/v3/products", mapOf("sku" to clean)) { body ->
+            body.jsonArray.firstOrNull()?.jsonObject?.toProduct()
+        }.mapVariationFallback(clean)
+    }
+
+    private suspend fun Outcome<Product?>.mapVariationFallback(sku: String): Outcome<Product?> {
+        if (this !is Outcome.Ok || value != null) return this
+        return get("/wp-json/wc/v3/products", mapOf("type" to "variation", "sku" to sku)) { body ->
+            body.jsonArray.firstOrNull()?.jsonObject?.toProduct()
+        }
+    }
+
+    override suspend fun product(id: Long): Outcome<Product> =
+        get("/wp-json/wc/v3/products/$id") { body -> body.jsonObject.toProduct() }
+
+    private suspend fun <T> get(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        parse: (kotlinx.serialization.json.JsonElement) -> T,
+    ): Outcome<T> = withContext(Dispatchers.IO) {
+        val base = credentials.normalizedBase()
+            ?: return@withContext Outcome.Err(AppError.InvalidUrl())
+        val url = base.newBuilder().apply {
+            // path may contain /wp-json/... segments
+            encodedPath(base.encodedPath.trimEnd('/') + path)
+            query.forEach { (k, v) -> addQueryParameter(k, v) }
+        }.build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", Credentials.basic(credentials.consumerKey, credentials.consumerSecret))
+            .header("Accept", "application/json")
+            .header("User-Agent", "ShopManager-Android/0.1")
+            .get()
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                when (response.code) {
+                    200, 201 -> try {
+                        Outcome.Ok(parse(json.parseToJsonElement(text)))
+                    } catch (e: Exception) {
+                        Outcome.Err(AppError.Parse())
+                    }
+                    401 -> Outcome.Err(AppError.Unauthorized())
+                    403 -> Outcome.Err(AppError.Forbidden())
+                    404 -> Outcome.Err(AppError.NotFound("آدرس REST ووکامرس پیدا نشد. مسیر wp-json/wc/v3 را بررسی کن."))
+                    429 -> Outcome.Err(AppError.RateLimited())
+                    in 500..599 -> Outcome.Err(AppError.Server(response.code))
+                    else -> Outcome.Err(AppError.Server(response.code, "پاسخ نامنتظره از فروشگاه (${response.code})."))
+                }
+            }
+        } catch (e: SocketTimeoutException) {
+            Outcome.Err(AppError.Timeout())
+        } catch (e: UnknownHostException) {
+            Outcome.Err(AppError.Network("آدرس فروشگاه پیدا نشد."))
+        } catch (e: IOException) {
+            Outcome.Err(AppError.Network())
+        }
+    }
+
+    companion object {
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(40, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+}
+
+private fun JsonObject.toProduct(): Product {
+    val stock = this["stock_status"]?.jsonPrimitive?.contentOrNull
+    return Product(
+        id = this["id"]?.jsonPrimitive?.longOrNull ?: 0,
+        parentId = this["parent_id"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0 },
+        name = this["name"]?.jsonPrimitive?.contentOrNull ?: "",
+        sku = this["sku"]?.jsonPrimitive?.contentOrNull ?: "",
+        price = this["price"]?.jsonPrimitive?.contentOrNull ?: "",
+        regularPrice = this["regular_price"]?.jsonPrimitive?.contentOrNull ?: "",
+        stockStatus = when (stock) {
+            "instock" -> StockStatus.InStock
+            "outofstock" -> StockStatus.OutOfStock
+            "onbackorder" -> StockStatus.OnBackorder
+            else -> StockStatus.Unknown
+        },
+        stockQuantity = this["stock_quantity"]?.jsonPrimitive?.intOrNull,
+        manageStock = this["manage_stock"]?.jsonPrimitive?.booleanOrNull ?: false,
+        imageUrl = this["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("src")?.jsonPrimitive?.contentOrNull,
+        type = this["type"]?.jsonPrimitive?.contentOrNull ?: "simple",
+    )
+}
+
+private fun JsonObject.toOrderSummary(): OrderSummary = OrderSummary(
+    id = this["id"]?.jsonPrimitive?.longOrNull ?: 0,
+    number = this["number"]?.jsonPrimitive?.contentOrNull ?: (this["id"]?.jsonPrimitive?.contentOrNull ?: ""),
+    status = this["status"]?.jsonPrimitive?.contentOrNull ?: "",
+    total = this["total"]?.jsonPrimitive?.contentOrNull ?: "0",
+    currency = this["currency"]?.jsonPrimitive?.contentOrNull ?: "",
+    dateCreated = this["date_created"]?.jsonPrimitive?.contentOrNull ?: "",
+    itemsCount = this["line_items"]?.jsonArray?.size ?: 0,
+)

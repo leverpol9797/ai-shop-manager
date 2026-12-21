@@ -1,0 +1,53 @@
+package ir.shopmanager.core.model
+
+/** A product or variation row as the shop UI needs it. WooCommerce is the source of truth. */
+data class Product(
+    val id: Long,
+    val parentId: Long?,
+    val name: String,
+    val sku: String,
+    val price: String,
+    val regularPrice: String,
+    val stockStatus: StockStatus,
+    val stockQuantity: Int?,
+    val manageStock: Boolean,
+    val imageUrl: String?,
+    val type: String,
+) {
+    val isVariation: Boolean get() = parentId != null
+    val stockLabelFa: String
+        get() = when {
+            stockStatus == StockStatus.OutOfStock -> "ناموجود"
+            manageStock && stockQuantity != null -> "موجودی: $stockQuantity"
+            stockStatus == StockStatus.OnBackorder -> "قابل سفارش (پیش‌خرید)"
+            else -> "موجود"
+        }
+}
+
+enum class StockStatus { InStock, OutOfStock, OnBackorder, Unknown }
+
+/** Minimal order summary for the dashboard and recent list. No customer PII is kept here. */
+data class OrderSummary(
+    val id: Long,
+    val number: String,
+    val status: String,
+    val total: String,
+    val currency: String,
+    val dateCreated: String,
+    val itemsCount: Int,
+)
+
+data class SalesReport(
+    val totalSales: String,
+    val netSales: String,
+    val totalOrders: Int,
+    val currency: String,
+)
+
+/** Snapshot of what the connection test returned. */
+data class StoreInfo(
+    val name: String,
+    val url: String,
+    val currency: String,
+    val wcVersion: String,
+)

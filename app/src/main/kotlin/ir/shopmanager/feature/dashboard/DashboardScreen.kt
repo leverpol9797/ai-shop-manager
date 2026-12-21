@@ -1,0 +1,180 @@
+package ir.shopmanager.feature.dashboard
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import ir.shopmanager.AppContainer
+import ir.shopmanager.core.common.formatMoney
+import ir.shopmanager.data.local.ShopSettings
+import ir.shopmanager.ui.LoadingState
+import ir.shopmanager.ui.MessageState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardScreen(container: AppContainer, settings: ShopSettings) {
+    val vm: DashboardViewModel = viewModel(key = "dashboard-${settings.storeUrl}") {
+        DashboardViewModel(container, settings.storeUrl)
+    }
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val currency = if (settings.currency.isBlank()) "IRT" else settings.currency
+
+    when {
+        ui.loading -> LoadingState()
+        ui.error != null && ui.store == null -> MessageState(
+            title = "اتصال برقرار نشد",
+            detail = ui.error,
+            action = {
+                androidx.compose.material3.Button(onClick = { vm.load(refresh = true) }) { Text("تلاش دوباره") }
+            },
+        )
+        else -> PullToRefreshBox(
+            isRefreshing = ui.refreshing,
+            onRefresh = { vm.load(refresh = true) },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(ui.store?.name.orEmpty(), style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                "نسخه ووکامرس: ${ui.store?.wcVersion ?: "?"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = { vm.load(refresh = true) }) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "به‌روزرسانی")
+                        }
+                    }
+                }
+                item {
+                    StatCard(
+                        title = "فروش امروز",
+                        value = ui.sales?.let { formatMoney(it.totalSales, currency) } ?: "—",
+                        icon = { Icon(Icons.Filled.ShoppingCart, contentDescription = null) },
+                    )
+                }
+                item {
+                    StatCard(
+                        title = "سفارش‌های امروز",
+                        value = ui.sales?.totalOrders?.toString() ?: "—",
+                        icon = { Icon(Icons.Filled.ShoppingCart, contentDescription = null) },
+                    )
+                }
+                if (ui.offlineNotice) {
+                    item {
+                        Text(
+                            "داده‌های فروش ممکن است کامل نباشد؛ اتصال را بررسی کن.",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+                item {
+                    Text("کم‌موجودها", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
+                }
+                if (ui.lowStock.isEmpty()) {
+                    item { Text("محصول کم‌موجودی نیست.", style = MaterialTheme.typography.bodyMedium) }
+                }
+                items(ui.lowStock, key = { "low-${it.id}" }) { p ->
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(p.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "SKU: ${p.sku.ifBlank { "—" }}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text("${p.stockQuantity ?: 0}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                item {
+                    Text("سفارش‌های اخیر", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
+                }
+                if (ui.orders.isEmpty()) {
+                    item { Text("سفارشی دریافت نشد.", style = MaterialTheme.typography.bodyMedium) }
+                }
+                items(ui.orders, key = { "order-${it.id}" }) { o ->
+                    Card {
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Inventory2, contentDescription = null)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("سفارش #${o.number}", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    o.dateCreated.take(10),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(formatMoney(o.total, o.currency.ifBlank { currency }), fontWeight = FontWeight.Bold)
+                                Text(o.status, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCard(title: String, value: String, icon: @Composable () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+        Row(
+            Modifier.fillMaxWidth().padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column {
+                Text(title, style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.height(4.dp))
+                Text(value, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            }
+            Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)) {
+                Row(Modifier.padding(10.dp)) { icon() }
+            }
+        }
+    }
+}

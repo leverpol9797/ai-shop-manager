@@ -1,0 +1,94 @@
+package ir.shopmanager.feature.products
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import ir.shopmanager.AppContainer
+import ir.shopmanager.core.common.formatMoney
+import ir.shopmanager.data.local.ShopSettings
+import ir.shopmanager.ui.LoadingState
+import ir.shopmanager.ui.MessageState
+
+@Composable
+fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
+    val vm: ProductsViewModel = viewModel(key = "products-${settings.storeUrl}") {
+        ProductsViewModel(container, settings.storeUrl)
+    }
+    val ui by vm.ui.collectAsStateWithLifecycle()
+
+    Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = ui.query,
+            onValueChange = vm::onQueryChange,
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            singleLine = true,
+            label = { Text("جستجوی محصول (نام یا SKU)") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+        )
+        when {
+            ui.loading -> LoadingState()
+            ui.notConfigured -> MessageState("فروشگاه تنظیم نشده", "از بخش تنظیمات، آدرس فروشگاه و کلیدهای ووکامرس را وارد کن.")
+            ui.error != null -> MessageState("خطا در جستجو", ui.error, action = {
+                androidx.compose.material3.TextButton(onClick = vm::search) { Text("تلاش دوباره") }
+            })
+            ui.searched && ui.items.isEmpty() -> MessageState("نتیجه‌ای پیدا نشد", "عبارت دیگری را جستجو کن.")
+            !ui.searched -> MessageState("محصولی را جستجو کن", "فهرست محصولات با اتصال به ووکامرس نمایش داده می‌شود.")
+            else -> LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(ui.items, key = { it.id }) { p ->
+                    Card {
+                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(p.name, style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        "SKU: ${p.sku.ifBlank { "—" }}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    formatMoney(p.price, settings.currency),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Text(
+                                p.stockLabelFa,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (p.stockStatus.name == "OutOfStock") MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
