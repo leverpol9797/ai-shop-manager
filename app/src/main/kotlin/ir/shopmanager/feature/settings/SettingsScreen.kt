@@ -258,6 +258,7 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings) {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun FlowChips(items: List<String>, selected: String, onSelect: (String) -> Unit) {
     androidx.compose.foundation.layout.FlowRow(
