@@ -22,7 +22,12 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - uses: android-actions/setup-android@v3
+      - name: Ensure SDK platform 35
+        run: |
+          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" > /dev/null || \
+          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools"/*/bin/sdkmanager \
+            "platforms;android-35" "build-tools;35.0.0" > /dev/null
 
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
