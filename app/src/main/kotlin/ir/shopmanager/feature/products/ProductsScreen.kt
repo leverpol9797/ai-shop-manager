@@ -28,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.AppContainer
 import ir.shopmanager.core.common.formatMoney
+import ir.shopmanager.core.model.StockStatus
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.ui.LoadingState
 import ir.shopmanager.ui.MessageState
@@ -82,7 +83,7 @@ fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
                             Text(
                                 p.stockLabelFa,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (p.stockStatus.name == "OutOfStock") MaterialTheme.colorScheme.error
+                                color = if (p.stockStatus == StockStatus.OutOfStock) MaterialTheme.colorScheme.error
                                 else MaterialTheme.colorScheme.primary,
                             )
                         }
