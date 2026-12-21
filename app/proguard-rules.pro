@@ -1,6 +1,7 @@
 # Agent runtime (pinned snapshot) and serialization
 -keepattributes *Annotation*, InnerClasses, Signature, RuntimeVisibleAnnotations
 -dontwarn org.slf4j.**
-# EncryptedSharedPreferences -> Tink references annotations not shipped in the APK
+# EncryptedSharedPreferences -> Tink references optional classes not shipped in the APK
 -dontwarn com.google.errorprone.annotations.**
--keep class com.google.crypto.tink.** { *; }
+-dontwarn com.google.api.client.**
+-dontwarn org.joda.time.**
