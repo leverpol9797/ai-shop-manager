@@ -146,7 +146,7 @@ fun AttachmentBubble(items: List<AttachmentRef>, modifier: Modifier = Modifier) 
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         items.forEach { ref ->
-            val thumbnail = if (isImageAttachment(ref)) rememberThumbnail(ref) else null
+            val thumbnail = if (ref.isImageAttachment()) rememberThumbnail(ref) else null
             if (thumbnail != null) {
                 val ratio = thumbnail.width.toFloat() / thumbnail.height.toFloat()
                 val width = if (ratio >= 1f) THUMBNAIL_MAX_DP.dp else (THUMBNAIL_MAX_DP * ratio).dp
@@ -256,7 +256,7 @@ private fun decodeThumbnail(path: String, maxPx: Int): Bitmap? = runCatching {
 }.getOrNull()
 
 private fun attachmentIcon(ref: AttachmentRef): ImageVector =
-    if (isImageAttachment(ref)) Icons.Filled.Image else Icons.Filled.Description
+    if (ref.isImageAttachment()) Icons.Filled.Image else Icons.Filled.Description
 
 /** «۱۲ کیلوبایت»-style size label for attachment cards. */
 internal fun formatFileSize(bytes: Long): String = when {
