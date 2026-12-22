@@ -6,7 +6,12 @@ import ir.shopmanager.agent.net.HttpFetchTool
 import ir.shopmanager.agent.net.JsonTool
 import ir.shopmanager.agent.shell.ShellTool
 import ir.shopmanager.agent.shell.WorkspaceTools
+import ir.shopmanager.agent.dev.DevTools
+import ir.shopmanager.agent.dev.DeveloperWorkspace
+import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.shop.OrderTools
+import ir.shopmanager.agent.skill.SkillCatalog
+import ir.shopmanager.agent.skill.SkillTools
 import ir.shopmanager.agent.shop.WooWriteTools
 import ir.shopmanager.core.common.Outcome
 import java.io.File
@@ -195,6 +200,8 @@ fun buildAgentTools(
     terminalEnabled: Boolean = false,
     workspaceDir: File,
     extraTools: List<AgentTool> = emptyList(),
+    profile: AgentProfile = AgentProfile.Consumer,
+    skillCatalog: SkillCatalog? = null,
 ): List<AgentTool> {
     val tools = mutableListOf<AgentTool>()
     container.wooStore(storeUrl)?.let { store ->
@@ -205,13 +212,19 @@ fun buildAgentTools(
     tools += GeneralTools().all()
     tools += JsonTool()
     tools += HttpFetchTool(logger = container.logger)
-    if (terminalEnabled) {
-        tools += ShellTool(workspaceDir, logger = container.logger)
-        tools += WorkspaceTools(workspaceDir, logger = container.logger).all()
+    if (profile == AgentProfile.Developer) {
+        val workspace = DeveloperWorkspace(workspaceDir, container.logger)
+        tools += DevTools(workspace).all()
+        if (terminalEnabled) {
+            tools += ShellTool(workspaceDir, logger = container.logger)
+            tools += WorkspaceTools(workspaceDir, logger = container.logger).all()
+        }
     }
+    skillCatalog?.let { tools += SkillTools(it).all() }
     tools += extraTools
-    tools += DemoHighRiskTool()
-    return tools
+    // Keeps the approval path exercised in development builds; removed once real writes are tested.
+    if (profile == AgentProfile.Developer) tools += DemoHighRiskTool()
+    return tools.filter(profile::allows)
 }
 
 /** Tiny recursive-descent arithmetic evaluator: no scripting engine, no code execution. */

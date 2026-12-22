@@ -1,0 +1,32 @@
+package ir.shopmanager.agent.profile
+
+import ir.shopmanager.agent.AgentTool
+import ir.shopmanager.agent.RiskLevel
+
+/**
+ * Two operator profiles, chosen in settings:
+ *
+ * - [Consumer] is the shop assistant: store and general tools only, no terminal, workspace,
+ *   web, developer or extension management.
+ * - [Developer] can use everything, but High/Critical tools still require explicit approval
+ *   in [ir.shopmanager.agent.ToolExecutor]; the profile only decides which tools are offered.
+ *
+ * Filtering happens on the executable side (when the tool list is built), never only in the UI.
+ */
+enum class AgentProfile(val id: String, val labelFa: String) {
+    Consumer("consumer", "مصرف‌کننده (دستیار فروشگاه)"),
+    Developer("developer", "توسعه‌دهنده (دسترسی کامل)"),
+    ;
+
+    fun allows(tool: AgentTool): Boolean = when (this) {
+        Developer -> true
+        Consumer -> tool.risk == RiskLevel.Low || tool.name.substringBefore('.') in consumerFamilies
+    }
+
+    companion object {
+        /** Tool families the consumer profile may use: the shop itself plus harmless helpers. */
+        val consumerFamilies = setOf("products", "orders", "inventory", "audit", "general", "json")
+
+        fun fromId(id: String?): AgentProfile = entries.firstOrNull { it.id == id } ?: Consumer
+    }
+}

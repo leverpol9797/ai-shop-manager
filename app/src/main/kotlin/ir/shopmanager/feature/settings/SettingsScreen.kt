@@ -39,7 +39,13 @@ import ir.shopmanager.AppContainer
 import ir.shopmanager.data.local.ShopSettings
 
 @Composable
-fun SettingsScreen(container: AppContainer, settings: ShopSettings, onOpenMcp: () -> Unit) {
+fun SettingsScreen(
+    container: AppContainer,
+    settings: ShopSettings,
+    onOpenMcp: () -> Unit = {},
+    onOpenProviders: () -> Unit = {},
+    onOpenExtensions: () -> Unit = {},
+) {
     val vm: SettingsViewModel = viewModel { SettingsViewModel(container, settings) }
     val ui by vm.ui.collectAsStateWithLifecycle()
 
@@ -109,6 +115,26 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings, onOpenMcp: (
 
         item { HorizontalDivider() }
         item { SectionTitle("سرویس مدل (OpenAI-compatible)") }
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenProviders),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("سرویس‌های مدل", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "چند پروفایل ذخیره‌شده با یک پروفایل فعال؛ افزودن، ویرایش و تست",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("‹", style = MaterialTheme.typography.titleLarge)
+                }
+            }
+        }
         item {
             OutlinedTextField(
                 value = ui.providerBaseUrl,
@@ -187,6 +213,23 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings, onOpenMcp: (
         }
 
         item {
+            Text("نقش دستیار", style = MaterialTheme.typography.labelLarge)
+            Text(
+                "مصرف‌کننده فقط ابزارهای فروشگاه را دارد؛ توسعه‌دهنده به ترمینال، فایل، Patch و همه ابزارها دسترسی دارد (عملیات حساس همچنان تأیید می‌خواهد).",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("consumer" to "مصرف‌کننده", "developer" to "توسعه‌دهنده").forEach { (code, label) ->
+                    FilterChip(
+                        selected = ui.agentProfile == code,
+                        onClick = { vm.update { copy(agentProfile = code) } },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+        item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Switch(checked = ui.terminalEnabled, onCheckedChange = { v -> vm.update { copy(terminalEnabled = v) } })
                 Spacer(Modifier.width(10.dp))
@@ -198,6 +241,18 @@ fun SettingsScreen(container: AppContainer, settings: ShopSettings, onOpenMcp: (
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+        }
+
+        item { HorizontalDivider() }
+        item { SectionTitle("افزونه‌ها و مهارت‌ها") }
+        item {
+            Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenExtensions)) {
+                Text(
+                    "مدیریت افزونه‌ها و مهارت‌ها",
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    style = MaterialTheme.typography.bodyLarge,
+                )
             }
         }
 

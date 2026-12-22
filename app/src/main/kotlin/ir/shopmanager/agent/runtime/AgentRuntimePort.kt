@@ -1,0 +1,103 @@
+package ir.shopmanager.agent.runtime
+
+import ir.shopmanager.agent.AgentLoop
+import ir.shopmanager.agent.AgentTool
+import ir.shopmanager.agent.ApprovalGate
+import ir.shopmanager.agent.ChatMessage
+import ir.shopmanager.agent.OpenAiCompatibleClient
+import ir.shopmanager.agent.ProviderEvent
+import ir.shopmanager.agent.ToolExecutor
+import ir.shopmanager.core.common.AppLogger
+import ir.shopmanager.data.local.AuditDao
+
+/**
+ * App-owned boundary around the agent engine.
+ *
+ * The harness guide names the KMP Agent Runtime as the intended engine, but its current
+ * 1.0.0-SNAPSHOT requires AGP 9.4.1 / Kotlin 2.4.21 / Gradle 9.x while this project builds with
+ * AGP 8.7.3 / Kotlin 2.1.0 / Gradle 8.13. Per the guide's rule "do not fake a missing capability;
+ * document the limitation and propose an independent solution", the UI and domain depend only on
+ * this port. [LocalHarnessRuntime] is the working implementation today; a KMP runtime adapter can
+ * replace it later (see docs/runtime-integration-fa.md) without touching features.
+ */
+interface AgentRuntimePort {
+    val engineId: String
+
+    /** Runs one turn and streams events back to the caller. */
+    suspend fun runTurn(request: TurnRequest, sink: TurnSink)
+
+    /** Cancels the running turn, if any. */
+    suspend fun cancel()
+}
+
+data class TurnRequest(
+    val baseUrl: String,
+    val apiKey: String,
+    val model: String,
+    val history: MutableList<ChatMessage>,
+    val systemPrompt: String,
+    val tools: List<AgentTool>,
+    val maxSteps: Int = 6,
+)
+
+/** UI-facing events of a turn. Tool events are already human readable. */
+sealed interface TurnUpdate {
+    data class TextDelta(val text: String) : TurnUpdate
+    data class ToolStarted(val name: String, val argsSummary: String) : TurnUpdate
+    data class ToolFinished(val name: String, val summary: String, val ok: Boolean, val result: String) : TurnUpdate
+    data class Failed(val messageFa: String) : TurnUpdate
+    data class Completed(val finalText: String) : TurnUpdate
+}
+
+fun interface TurnSink {
+    suspend fun emit(update: TurnUpdate)
+}
+
+/** Current engine: our own agent loop on top of the existing provider client and tool executor. */
+class LocalHarnessRuntime(
+    private val gate: ApprovalGate,
+    private val audit: AuditDao?,
+    private val logger: AppLogger? = null,
+) : AgentRuntimePort {
+    override val engineId: String = "local-harness"
+
+    private val provider = OpenAiCompatibleClient(logger)
+
+    override suspend fun runTurn(request: TurnRequest, sink: TurnSink) {
+        val executor = ToolExecutor(
+            tools = request.tools.associateBy { it.name },
+            gate = gate,
+            audit = audit,
+            logger = logger,
+        )
+        val loop = AgentLoop(provider, executor, request.tools, maxSteps = request.maxSteps)
+        val streaming = StringBuilder()
+        loop.run(
+            config = AgentLoop.Config(request.baseUrl, request.apiKey, request.model),
+            history = request.history,
+            systemPrompt = request.systemPrompt,
+            onEvent = { event ->
+                when (event) {
+                    is ProviderEvent.TextDelta -> {
+                        streaming.append(event.text)
+                        sink.emit(TurnUpdate.TextDelta(event.text))
+                    }
+                    is ProviderEvent.Failed -> sink.emit(TurnUpdate.Failed(event.messageFa))
+                    is ProviderEvent.AssistantDone -> Unit
+                }
+            },
+            onToolEvent = { tool, summary, ok, result ->
+                if (result.isEmpty()) {
+                    sink.emit(TurnUpdate.ToolStarted(tool, summary))
+                } else {
+                    sink.emit(TurnUpdate.ToolFinished(tool, summary, ok, result))
+                }
+            },
+        )
+        sink.emit(TurnUpdate.Completed(streaming.toString()))
+    }
+
+    override suspend fun cancel() {
+        // The caller cancels the coroutine running runTurn; the loop is cooperative.
+    }
+}

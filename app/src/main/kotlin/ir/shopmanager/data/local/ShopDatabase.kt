@@ -9,6 +9,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.Update
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -147,6 +148,58 @@ interface McpServerDao {
     suspend fun delete(id: Long)
 }
 
+/**
+ * One saved model-service endpoint (base URL + model) the user can switch between.
+ * The API key is deliberately absent: it lives in
+ * [ir.shopmanager.data.secure.SecretStore] under `provider_key_<id>` and never touches Room.
+ * [lastStatus] is the last test result ("ok"/"error") shown on the providers screen.
+ */
+@Entity(tableName = "provider_profile")
+data class ProviderProfileEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val baseUrl: String,
+    val model: String,
+    val isActive: Boolean = false,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val lastStatus: String? = null,
+)
+
+@Dao
+interface ProviderProfileDao {
+    @Query("SELECT * FROM provider_profile ORDER BY createdAt ASC, id ASC")
+    fun observeAll(): Flow<List<ProviderProfileEntity>>
+
+    @Query("SELECT * FROM provider_profile WHERE isActive = 1 LIMIT 1")
+    suspend fun active(): ProviderProfileEntity?
+
+    @Insert
+    suspend fun insert(profile: ProviderProfileEntity): Long
+
+    @Update
+    suspend fun update(profile: ProviderProfileEntity)
+
+    @Query("UPDATE provider_profile SET lastStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun updateStatus(id: Long, status: String?, now: Long)
+
+    @Query("UPDATE provider_profile SET isActive = 0")
+    suspend fun clearActive()
+
+    @Query("UPDATE provider_profile SET isActive = 1, updatedAt = :now WHERE id = :id")
+    suspend fun markActive(id: Long, now: Long)
+
+    /** Switches the active profile in one transaction so two rows can never be active at once. */
+    @Transaction
+    suspend fun activate(id: Long, now: Long) {
+        clearActive()
+        markActive(id, now)
+    }
+
+    @Query("DELETE FROM provider_profile WHERE id = :id")
+    suspend fun delete(id: Long)
+}
+
 @Database(
     entities = [
         AuditEntry::class,
@@ -154,8 +207,9 @@ interface McpServerDao {
         AgentSessionEntity::class,
         AgentMessageEntity::class,
         McpServerEntity::class,
+        ProviderProfileEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class ShopDatabase : RoomDatabase() {
@@ -163,6 +217,7 @@ abstract class ShopDatabase : RoomDatabase() {
     abstract fun logDao(): AppLogDao
     abstract fun agentDao(): AgentDao
     abstract fun mcpServerDao(): McpServerDao
+    abstract fun providerProfileDao(): ProviderProfileDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -186,6 +241,18 @@ abstract class ShopDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS `mcp_server` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `url` TEXT NOT NULL, `headerName` TEXT, `enabled` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `lastStatus` TEXT, `lastToolCount` INTEGER)",
+                )
+            }
+        }
+
+        /**
+         * Adds the saved provider profiles (multiple endpoints/models with one active one).
+         * API keys are not part of this table; they stay in the Keystore under `provider_key_<id>`.
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `provider_profile` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `baseUrl` TEXT NOT NULL, `model` TEXT NOT NULL, `isActive` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `lastStatus` TEXT)",
                 )
             }
         }

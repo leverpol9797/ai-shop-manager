@@ -15,6 +15,8 @@ import ir.shopmanager.agent.ProviderEvent
 import ir.shopmanager.agent.Role
 import ir.shopmanager.agent.ToolExecutor
 import ir.shopmanager.agent.buildAgentTools
+import ir.shopmanager.agent.profile.AgentProfile
+import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.mcp.McpClient
 import ir.shopmanager.data.local.McpServerEntity
@@ -31,14 +33,47 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
+/** Lifecycle of one tool call shown as a card in the transcript. */
+enum class ToolStatus { Running, Ok, Error }
+
+/**
+ * One entry of the chat transcript. The sealed model replaces the old text-only line so the
+ * UI can render tool calls, errors and notices as structured components instead of strings.
+ */
+sealed interface ChatItem {
+    data class User(val text: String) : ChatItem
+    data class Assistant(val text: String) : ChatItem
+    data class ToolCall(
+        val name: String,
+        val argsSummary: String,
+        val status: ToolStatus,
+        val resultText: String? = null,
+    ) : ChatItem
+    data class Error(val text: String) : ChatItem
+    data class Info(val text: String) : ChatItem
+}
+
+/** Backwards-compatible view of one [ChatItem] as plain text, kept for simple call sites. */
 data class ChatLine(val text: String, val kind: Kind) {
     enum class Kind { User, Assistant, Tool, Error, Info }
+
+    fun toItem(): ChatItem = when (kind) {
+        Kind.User -> ChatItem.User(text)
+        Kind.Assistant -> ChatItem.Assistant(text)
+        Kind.Tool -> ChatItem.ToolCall(text.substringBefore(" → "), text.substringAfter(" → ", ""), ToolStatus.Ok)
+        Kind.Error -> ChatItem.Error(text)
+        Kind.Info -> ChatItem.Info(text)
+    }
 }
+
+/** One row of the session drawer: the stored header plus the message count loaded on demand. */
+data class SessionSummary(val session: AgentSessionEntity, val messageCount: Int?)
 
 data class ChatUi(
     val sessionId: String = "",
     val sessions: List<AgentSessionEntity> = emptyList(),
-    val lines: List<ChatLine> = emptyList(),
+    val sessionCounts: Map<String, Int> = emptyMap(),
+    val items: List<ChatItem> = emptyList(),
     val streaming: String = "",
     val running: Boolean = false,
     val pendingApproval: PendingApproval? = null,
@@ -47,7 +82,11 @@ data class ChatUi(
     val modelsError: String? = null,
     val modelsHost: String? = null,
     val activeToolCount: Int = 0,
-)
+    val mcpConnectedCount: Int = 0,
+) {
+    fun summaryOf(session: AgentSessionEntity): SessionSummary =
+        SessionSummary(session, sessionCounts[session.id])
+}
 
 class ChatViewModel(
     private val container: AppContainer,
@@ -71,8 +110,11 @@ class ChatViewModel(
     private val _selectedModel = MutableStateFlow(initialSettings.providerModel)
     val selectedModel: StateFlow<String> = _selectedModel.asStateFlow()
 
+    /** Last user message of this session, used by «تلاش دوباره» on an error. */
+    private var lastUserText: String? = null
     private var approvalDeferred: CompletableDeferred<ApprovalDecision>? = null
     private var runJob: Job? = null
+    private var countsJob: Job? = null
     private val history = mutableListOf<ChatMessage>()
     private var enabledMcpServers: List<McpServerEntity> = emptyList()
     private var lastModelsBaseUrl: String? = null
@@ -90,12 +132,18 @@ class ChatViewModel(
         viewModelScope.launch {
             container.database.agentDao().sessions().collect { sessions ->
                 _ui.value = _ui.value.copy(sessions = sessions)
+                refreshSessionCounts(sessions)
             }
         }
         viewModelScope.launch { fetchModels() }
         viewModelScope.launch {
             container.mcpServerRepository.servers.collect { servers ->
                 enabledMcpServers = servers.filter { it.enabled }
+                _ui.value = _ui.value.copy(
+                    mcpConnectedCount = enabledMcpServers.count {
+                        it.lastStatus == McpServerRepository.STATUS_OK
+                    },
+                )
             }
         }
     }
@@ -142,7 +190,17 @@ class ChatViewModel(
     fun newSession() {
         cancel()
         history.clear()
-        _ui.value = ChatUi(sessionId = newSessionId(), sessions = _ui.value.sessions, availableModels = _ui.value.availableModels)
+        lastUserText = null
+        _ui.value = ChatUi(
+            sessionId = newSessionId(),
+            sessions = _ui.value.sessions,
+            sessionCounts = _ui.value.sessionCounts,
+            availableModels = _ui.value.availableModels,
+            modelsHost = _ui.value.modelsHost,
+            modelsError = _ui.value.modelsError,
+            activeToolCount = _ui.value.activeToolCount,
+            mcpConnectedCount = _ui.value.mcpConnectedCount,
+        )
     }
 
     fun openSession(session: AgentSessionEntity) {
@@ -151,26 +209,50 @@ class ChatViewModel(
             val stored = container.sessionStore.loadHistory(session.id)
             history.clear()
             history.addAll(stored)
-            val lines = stored.mapNotNull { m ->
+            lastUserText = stored.lastOrNull { it.role == Role.User }?.content
+            val items = stored.mapNotNull { m ->
                 when (m.role) {
-                    Role.User -> ChatLine(m.content, ChatLine.Kind.User)
-                    Role.Assistant -> ChatLine(m.content, ChatLine.Kind.Assistant).takeIf { m.content.isNotBlank() }
-                    Role.Tool -> ChatLine(m.content, ChatLine.Kind.Tool)
+                    Role.User -> ChatItem.User(m.content)
+                    Role.Assistant -> ChatItem.Assistant(m.content).takeIf { m.content.isNotBlank() }
+                    Role.Tool -> ChatItem.ToolCall(
+                        name = m.content.substringBefore(" → "),
+                        argsSummary = "",
+                        status = ToolStatus.Ok,
+                        resultText = m.content.substringAfter(" → ", m.content),
+                    )
                     else -> null
                 }
             }
-            _ui.value = _ui.value.copy(sessionId = session.id, lines = lines, streaming = "")
+            _ui.value = _ui.value.copy(sessionId = session.id, items = items, streaming = "")
         }
     }
 
     fun deleteSession(session: AgentSessionEntity) {
         viewModelScope.launch {
             container.sessionStore.deleteSession(session.id)
+            _ui.value = _ui.value.copy(sessionCounts = _ui.value.sessionCounts - session.id)
             if (session.id == _ui.value.sessionId) newSession()
         }
     }
 
-    fun send(text: String) {
+    /** Re-sends the last user message after a failed turn, keeping the transcript visible. */
+    fun retry() {
+        val text = lastUserText ?: return
+        if (_ui.value.running) return
+        // Drop the trailing error entry so the retried turn does not stack errors.
+        val items = _ui.value.items.dropLastWhile { it is ChatItem.Error }
+        _ui.value = _ui.value.copy(items = items)
+        // Truncate the failed turn from the model history: everything after the last user
+        // message belongs to it, and orphaned tool messages would break the next request.
+        val lastUserIndex = history.indexOfLast { it.role == Role.User && it.content == text }
+        if (lastUserIndex >= 0) {
+            while (history.size > lastUserIndex) history.removeAt(history.lastIndex)
+        }
+        // The user bubble is already in the transcript; do not duplicate it.
+        send(text, echoUser = false)
+    }
+
+    fun send(text: String, echoUser: Boolean = true) {
         if (text.isBlank() || _ui.value.running) return
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY)
         if (apiKey.isNullOrBlank()) {
@@ -181,7 +263,8 @@ class ChatViewModel(
         container.logger.i("Chat", "send session=$sessionId chars=${text.length} model=${_selectedModel.value}")
         val userMessage = ChatMessage(Role.User, text)
         history.add(userMessage)
-        appendLine(ChatLine(text, ChatLine.Kind.User))
+        lastUserText = text
+        if (echoUser) appendItem(ChatItem.User(text))
         _ui.value = _ui.value.copy(running = true, streaming = "", notConfigured = false)
         persist(sessionId, userMessage)
 
@@ -206,11 +289,11 @@ class ChatViewModel(
                         when (val loaded = McpAgentTools(client, serverId, server.name).load()) {
                             is ir.shopmanager.core.common.Outcome.Ok -> extra += loaded.value
                             is ir.shopmanager.core.common.Outcome.Err ->
-                                appendLine(ChatLine("MCP ${server.name}: ${loaded.error.messageFa}", ChatLine.Kind.Error))
+                                appendItem(ChatItem.Error("MCP ${server.name}: ${loaded.error.messageFa}"))
                         }
                     }
                     is ir.shopmanager.core.common.Outcome.Err ->
-                        appendLine(ChatLine("MCP ${server.name}: ${init.error.messageFa}", ChatLine.Kind.Error))
+                        appendItem(ChatItem.Error("MCP ${server.name}: ${init.error.messageFa}"))
                 }
             }
             val tools = buildAgentTools(
@@ -220,6 +303,8 @@ class ChatViewModel(
                 terminalEnabled = settings.terminalEnabled,
                 workspaceDir = container.workspaceDir(appContext),
                 extraTools = extra,
+                profile = AgentProfile.fromId(settings.agentProfile),
+                skillCatalog = container.skillCatalog,
             )
             _ui.value = _ui.value.copy(activeToolCount = tools.size)
             val executor = ToolExecutor(
@@ -230,6 +315,9 @@ class ChatViewModel(
             )
             val loop = AgentLoop(provider, executor, tools)
             var failed = false
+            // AgentLoop reports each call twice: once when it starts (empty result) and once
+            // when it finishes. The first event opens the card, the second fills in its outcome.
+            val openToolCards = ArrayDeque<Int>()
             loop.run(
                 config = AgentLoop.Config(settings.providerBaseUrl, apiKey, _selectedModel.value),
                 history = history,
@@ -239,22 +327,32 @@ class ChatViewModel(
                         is ProviderEvent.TextDelta -> _ui.value = _ui.value.copy(streaming = _ui.value.streaming + ev.text)
                         is ProviderEvent.Failed -> {
                             failed = true
-                            appendLine(ChatLine(ev.messageFa, ChatLine.Kind.Error))
+                            // Keep whatever the model already produced, then show the error under it.
+                            flushStreaming()
+                            appendItem(ChatItem.Error(ev.messageFa))
                         }
                         is ProviderEvent.AssistantDone -> Unit
                     }
                 },
                 onToolEvent = { tool, summary, ok, result ->
-                    appendLine(ChatLine("$tool → $summary", if (ok) ChatLine.Kind.Tool else ChatLine.Kind.Error))
-                    persist(sessionId, ChatMessage(Role.Tool, "$tool → ${result.take(4000)}"))
+                    if (result.isEmpty() && ok) {
+                        // The assistant text that led to this call belongs above the card.
+                        flushStreaming()
+                        val index = addToolCard(ChatItem.ToolCall(tool, summary, ToolStatus.Running))
+                        openToolCards.addLast(index)
+                    } else {
+                        val index = openToolCards.removeFirstOrNull()
+                        updateToolCard(index, ChatItem.ToolCall(tool, summary, if (ok) ToolStatus.Ok else ToolStatus.Error, result))
+                    }
                 },
             )
             val finalText = _ui.value.streaming
             if (finalText.isNotBlank()) {
-                appendLine(ChatLine(finalText, ChatLine.Kind.Assistant))
-                persist(sessionId, ChatMessage(Role.Assistant, finalText))
+                appendItem(ChatItem.Assistant(finalText))
             }
             if (!failed) {
+                // The whole conversation, including tool calls and results, is saved at once;
+                // persisting single messages here would race with this replace.
                 persistFullHistory(sessionId)
                 runCatching { container.sessionStore.touchSession(sessionId, titleOf(text), _selectedModel.value) }
                 runCatching { container.sessionStore.trim(sessionId) }
@@ -267,13 +365,54 @@ class ChatViewModel(
     fun cancel() {
         runJob?.cancel()
         resolveApproval(ApprovalDecision.Deny)
+        // Keep the partial answer visible instead of dropping it when the user stops the run.
+        flushStreaming()
         _ui.value = _ui.value.copy(running = false, streaming = "")
     }
 
     private fun titleOf(text: String) = text.trim().take(40).ifBlank { "گفتگو" }
 
-    private fun appendLine(line: ChatLine) {
-        _ui.value = _ui.value.copy(lines = _ui.value.lines + line)
+    /** Moves the live streaming buffer into the transcript as a finished assistant message. */
+    private fun flushStreaming() {
+        val text = _ui.value.streaming
+        if (text.isNotBlank()) {
+            _ui.value = _ui.value.copy(items = _ui.value.items + ChatItem.Assistant(text), streaming = "")
+        }
+    }
+
+    private fun appendItem(item: ChatItem) {
+        _ui.value = _ui.value.copy(items = _ui.value.items + item)
+    }
+
+    /** Appends a tool card and returns its index for the completion update. */
+    private fun addToolCard(card: ChatItem.ToolCall): Int {
+        val items = _ui.value.items + card
+        _ui.value = _ui.value.copy(items = items)
+        return items.lastIndex
+    }
+
+    private fun updateToolCard(index: Int?, card: ChatItem.ToolCall) {
+        val i = index
+        val items = _ui.value.items.toMutableList()
+        if (i == null || i !in items.indices) {
+            // No matching start event (e.g. resumed mid-run): show the completed card anyway.
+            appendItem(card)
+            return
+        }
+        items[i] = card
+        _ui.value = _ui.value.copy(items = items)
+    }
+
+    /** Loads message counts for the session drawer; headers are cheap, counts need one query each. */
+    private fun refreshSessionCounts(sessions: List<AgentSessionEntity>) {
+        countsJob?.cancel()
+        if (sessions.isEmpty()) return
+        countsJob = viewModelScope.launch {
+            val counts = sessions.associate { s ->
+                s.id to runCatching { container.database.agentDao().messages(s.id).size }.getOrDefault(0)
+            }
+            _ui.value = _ui.value.copy(sessionCounts = counts)
+        }
     }
 
     private fun persist(sessionId: String, message: ChatMessage) {

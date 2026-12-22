@@ -14,5 +14,9 @@ dependencyResolutionManagement {
     }
 }
 
+// The KMP Agent Runtime (MIT, https://github.com/NoHarry/kmp-agent-runtime) is cloned here by CI at the
+// pinned commit; it is gitignored and provides cc.noharry:agent-runtime and cc.noharry:agent-kit.
+includeBuild("third_party/kmp-agent-runtime")
+
 rootProject.name = "ai-shop-manager"
 include(":app")

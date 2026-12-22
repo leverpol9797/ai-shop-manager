@@ -9,10 +9,15 @@ on:
 permissions:
   contents: write
 
+env:
+  # Pinned KMP Agent Runtime consumed through includeBuild (see docs/runtime-integration-fa.md)
+  RUNTIME_REPO: https://github.com/NoHarry/kmp-agent-runtime
+  RUNTIME_SHA: 273c816f0023b9635185522e094ea3c90461099e
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -22,12 +27,18 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: Ensure SDK platform 35
+      - name: Clone pinned agent runtime
         run: |
-          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-35" "build-tools;35.0.0" > /dev/null || \
-          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools"/*/bin/sdkmanager \
-            "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          git clone --quiet "$RUNTIME_REPO" third_party/kmp-agent-runtime
+          cd third_party/kmp-agent-runtime
+          git checkout --quiet "$RUNTIME_SHA"
+          git log -1 --format='runtime %h %s'
+
+      - name: Ensure SDK platform 36
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          (yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null) || \
+          (yes | "$SDK"/cmdline-tools/*/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null)
 
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
@@ -52,4 +63,4 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }}
           files: app/build/outputs/apk/release/*.apk
-          generate_release_notes: true
+          generate-release-notes: true

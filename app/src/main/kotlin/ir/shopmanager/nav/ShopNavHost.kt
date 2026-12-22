@@ -42,6 +42,8 @@ import ir.shopmanager.feature.logs.LogsScreen
 import ir.shopmanager.feature.invoice.InvoiceScreen
 import ir.shopmanager.feature.mcp.McpServersScreen
 import ir.shopmanager.feature.products.ProductsScreen
+import ir.shopmanager.feature.extensions.ExtensionsScreen
+import ir.shopmanager.feature.providers.ProvidersScreen
 import ir.shopmanager.feature.settings.SettingsScreen
 import kotlinx.coroutines.launch
 
@@ -58,6 +60,8 @@ enum class Dest(val route: String, val labelFa: String, val icon: ImageVector) {
 object Routes {
     const val INVOICE = "invoice/{orderId}"
     const val MCP = "mcp"
+    const val PROVIDERS = "providers"
+    const val EXTENSIONS = "extensions"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,9 +140,19 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                 composable(Dest.Chat.route) { ChatScreen(container, settings) }
                 composable(Dest.Logs.route) { LogsScreen(container) }
                 composable(Dest.Settings.route) {
-                    SettingsScreen(container, settings, onOpenMcp = { navController.navigate(Routes.MCP) })
+                    SettingsScreen(
+                        container,
+                        settings,
+                        onOpenMcp = { navController.navigate(Routes.MCP) },
+                        onOpenProviders = { navController.navigate(Routes.PROVIDERS) },
+                        onOpenExtensions = { navController.navigate(Routes.EXTENSIONS) },
+                    )
                 }
                 composable(Routes.MCP) { McpServersScreen(container) }
+                composable(Routes.PROVIDERS) { ProvidersScreen(container) }
+                composable(Routes.EXTENSIONS) {
+                    ExtensionsScreen(container.pluginRegistry, container.skillCatalog)
+                }
                 composable(
                     Routes.INVOICE,
                     arguments = listOf(androidx.navigation.navArgument("orderId") { type = androidx.navigation.NavType.LongType }),

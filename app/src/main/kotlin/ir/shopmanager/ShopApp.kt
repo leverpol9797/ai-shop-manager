@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.data.local.McpServerRepository
+import ir.shopmanager.data.local.ProviderProfileRepository
 import ir.shopmanager.data.local.SettingsRepository
 import ir.shopmanager.data.local.ShopDatabase
 import ir.shopmanager.data.secure.SecretStore
@@ -13,6 +14,12 @@ import ir.shopmanager.data.woo.WooStore
 import ir.shopmanager.data.woo.WooWriteClient
 import ir.shopmanager.data.woo.WooStoreWriter
 import ir.shopmanager.agent.session.SessionStore
+import ir.shopmanager.agent.plugin.FilePluginStorage
+import ir.shopmanager.agent.plugin.PluginHost
+import ir.shopmanager.agent.plugin.PluginRegistry
+import ir.shopmanager.agent.registry.ToolRegistry
+import ir.shopmanager.agent.skill.FileSkillStorage
+import ir.shopmanager.agent.skill.SkillCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,12 +35,12 @@ class ShopApp : android.app.Application() {
     }
 }
 
-class AppContainer(context: Context) {
+class AppContainer(private val context: Context) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val secretStore = SecretStore(context)
     val settingsRepository = SettingsRepository(context)
     val database: ShopDatabase = Room.databaseBuilder(context, ShopDatabase::class.java, "shop.db")
-        .addMigrations(ShopDatabase.MIGRATION_1_2, ShopDatabase.MIGRATION_2_3)
+        .addMigrations(ShopDatabase.MIGRATION_1_2, ShopDatabase.MIGRATION_2_3, ShopDatabase.MIGRATION_3_4)
         .fallbackToDestructiveMigration()
         .build()
 
@@ -42,6 +49,11 @@ class AppContainer(context: Context) {
     /** MCP server registry (Room rows) with header secrets in the Keystore. */
     val mcpServerRepository: McpServerRepository by lazy {
         McpServerRepository(database.mcpServerDao(), secretStore, logger)
+    }
+
+    /** Saved model-service profiles; one is active and mirrors into settings + the legacy key slot. */
+    val providerProfileRepository: ProviderProfileRepository by lazy {
+        ProviderProfileRepository(database.providerProfileDao(), secretStore, settingsRepository, logger)
     }
 
     /**
@@ -61,6 +73,23 @@ class AppContainer(context: Context) {
         val secret = secretStore.get(SecretStore.WOO_CONSUMER_SECRET) ?: return null
         if (url.isBlank()) return null
         return WooWriteClient(WooCredentials(url, key, secret), logger = logger)
+    }
+
+    /** Central tool registry; extension tools are registered here at startup. */
+    val toolRegistry: ToolRegistry by lazy { ToolRegistry(logger = logger) }
+
+    /** Extension runtime: compiled-in plugins with explicit permissions and persisted state. */
+    val pluginRegistry: PluginRegistry by lazy {
+        PluginRegistry(
+            host = PluginHost(toolRegistry, appVersion = 1, logger = logger),
+            logger = logger,
+            storage = FilePluginStorage(workspaceDir(context)),
+        )
+    }
+
+    /** Skills available to the agent (built-ins plus user-defined ones persisted as JSON). */
+    val skillCatalog: SkillCatalog by lazy {
+        SkillCatalog(FileSkillStorage(workspaceDir(context)))
     }
 
     /** Durable agent history backed by Room. */

@@ -13,3 +13,4 @@ captures/
 *.jks
 keystore.properties
 keystore/
+third_party/

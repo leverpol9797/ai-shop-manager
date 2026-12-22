@@ -23,6 +23,7 @@ data class ShopSettings(
     val mcpServerUrl: String = "",
     val mcpServerName: String = "",
     val terminalEnabled: Boolean = false,
+    val agentProfile: String = "consumer",
 )
 
 class SettingsRepository(private val context: Context) {
@@ -38,6 +39,7 @@ class SettingsRepository(private val context: Context) {
         val mcpServerUrl = stringPreferencesKey("mcp_server_url")
         val mcpServerName = stringPreferencesKey("mcp_server_name")
         val terminalEnabled = booleanPreferencesKey("terminal_enabled")
+        val agentProfile = stringPreferencesKey("agent_profile")
     }
 
     val settings: Flow<ShopSettings> = context.dataStore.data.map { p ->
@@ -53,6 +55,7 @@ class SettingsRepository(private val context: Context) {
             mcpServerUrl = p[Keys.mcpServerUrl] ?: "",
             mcpServerName = p[Keys.mcpServerName] ?: "",
             terminalEnabled = p[Keys.terminalEnabled] ?: false,
+            agentProfile = p[Keys.agentProfile] ?: "consumer",
         )
     }
 
@@ -69,6 +72,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setDarkTheme(dark: Boolean) = edit { it[Keys.darkTheme] = dark }
     suspend fun setAgentEnabled(enabled: Boolean) = edit { it[Keys.agentEnabled] = enabled }
     suspend fun setTerminalEnabled(enabled: Boolean) = edit { it[Keys.terminalEnabled] = enabled }
+    suspend fun setAgentProfile(profileId: String) = edit { it[Keys.agentProfile] = profileId }
     suspend fun setMcpServer(name: String, url: String) = edit {
         it[Keys.mcpServerName] = name.trim(); it[Keys.mcpServerUrl] = url.trim()
     }
