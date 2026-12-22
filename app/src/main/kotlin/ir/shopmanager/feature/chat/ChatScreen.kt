@@ -239,9 +239,15 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
             text = {
                 Column {
                     Text("ابزار: ${approval.toolName}", fontWeight = FontWeight.Bold)
-                    Text("سطح ریسک: ${riskLabel(approval.risk)}")
                     Spacer(Modifier.height(8.dp))
                     Text("پارامترها: ${approval.argsSummary}", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(4.dp))
+                    // The grant key is a full argument hash; showing it would not help the user.
+                    Text(
+                        "سطح ریسک: ${riskLabel(approval.risk)} • «تأیید در این جلسه» فقط برای پارامترهای یکسان (اثر انگشت یکسان درخواست) اعمال می‌شود، نه برای ابزار مشابه با پارامترهای دیگر.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             },
             confirmButton = {
@@ -249,6 +255,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
             },
             dismissButton = {
                 Row {
+                    TextButton(onClick = { vm.cancelAllApprovals() }) { Text("لغو همه") }
                     TextButton(onClick = { vm.resolveApproval(ApprovalDecision.Deny) }) { Text("رد") }
                     if (approval.risk != RiskLevel.Critical) {
                         TextButton(onClick = { vm.resolveApproval(ApprovalDecision.ApproveForSession) }) { Text("تأیید در این جلسه") }

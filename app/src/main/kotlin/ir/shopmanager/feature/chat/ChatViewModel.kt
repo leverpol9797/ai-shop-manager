@@ -17,6 +17,7 @@ import ir.shopmanager.agent.PendingApproval
 import ir.shopmanager.agent.ProviderEvent
 import ir.shopmanager.agent.Role
 import ir.shopmanager.agent.ToolExecutor
+import ir.shopmanager.agent.approval.ApprovalManager
 import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.self.AppEnvironment
@@ -36,7 +37,7 @@ import ir.shopmanager.data.local.AttachmentRef
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.data.secure.SecretStore
 import ir.shopmanager.core.common.Outcome
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -147,7 +148,8 @@ class ChatViewModel(
 
     /** Attachments of the last user message, re-queued by «تلاش دوباره». */
     private var lastUserPending: List<AttachmentRef> = emptyList()
-    private var approvalDeferred: CompletableDeferred<ApprovalDecision>? = null
+    /** Queues approval requests, remembers session grants and mirrors the shown one into [_ui]. */
+    private val approvals = ApprovalManager(container.logger)
     private var runJob: Job? = null
     private var countsJob: Job? = null
     private val history = mutableListOf<ChatMessage>()
@@ -164,6 +166,11 @@ class ChatViewModel(
     """.trimIndent()
 
     init {
+        viewModelScope.launch {
+            approvals.current.collect { pending ->
+                _ui.value = _ui.value.copy(pendingApproval = pending)
+            }
+        }
         viewModelScope.launch {
             container.database.agentDao().sessions().collect { sessions ->
                 _ui.value = _ui.value.copy(sessions = sessions)
@@ -259,17 +266,15 @@ class ChatViewModel(
         }
     }
 
-    override suspend fun request(approval: PendingApproval): ApprovalDecision {
-        val deferred = CompletableDeferred<ApprovalDecision>()
-        approvalDeferred = deferred
-        _ui.value = _ui.value.copy(pendingApproval = approval)
-        return deferred.await().also { _ui.value = _ui.value.copy(pendingApproval = null) }
-    }
+    override suspend fun request(approval: PendingApproval): ApprovalDecision = approvals.request(approval)
 
     fun resolveApproval(decision: ApprovalDecision) {
-        approvalDeferred?.complete(decision)
-        approvalDeferred = null
-        _ui.value = _ui.value.copy(pendingApproval = null)
+        viewModelScope.launch { approvals.resolve(decision) }
+    }
+
+    /** Denies every queued approval, e.g. from the dialog's «لغو همه». */
+    fun cancelAllApprovals() {
+        viewModelScope.launch { approvals.cancelAll() }
     }
 
     fun newSession() {
@@ -574,8 +579,13 @@ class ChatViewModel(
     }
 
     fun cancel() {
-        runJob?.cancel()
-        resolveApproval(ApprovalDecision.Deny)
+        // Deny pending approvals before stopping the turn: the suspended gate call then resumes
+        // with Deny instead of waiting forever. UNDISPATCHED keeps this synchronous in the normal
+        // case (the manager's lock is free), so the stop button still updates the UI immediately.
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            approvals.cancelAll()
+            runJob?.cancel()
+        }
         // Keep the partial answer visible instead of dropping it when the user stops the run.
         flushStreaming()
         _ui.value = _ui.value.copy(running = false, streaming = "")
