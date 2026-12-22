@@ -4,6 +4,7 @@ import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.data.local.AuditDao
 import ir.shopmanager.data.local.AuditEntry
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Writes one audit row per tool call, whichever engine executed it.
@@ -78,5 +79,8 @@ class DaoAuditRecorder(
  * and an empty object is reported explicitly instead of as an empty string.
  */
 fun summarizeToolArgs(args: JsonObject, maxValueChars: Int = 80): String =
-    args.entries.joinToString(", ") { (key, value) -> "$key=${value.toString().take(maxValueChars)}" }
-        .ifBlank { "بدون پارامتر" }
+    args.entries.joinToString(", ") { (key, value) ->
+        // A JSON string is shown as its bare text: `expression=2*3`, not `expression="2*3"`.
+        val text = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: value.toString()
+        "$key=${text.take(maxValueChars)}"
+    }.ifBlank { "بدون پارامتر" }
