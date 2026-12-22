@@ -6,7 +6,6 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import ir.shopmanager.AppContainer
-import ir.shopmanager.agent.AgentLoop
 import ir.shopmanager.agent.AgentTool
 import ir.shopmanager.agent.ApprovalDecision
 import ir.shopmanager.agent.ApprovalGate
@@ -59,9 +58,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /** Maximum number of files that can ride along with one message. */
 const val MAX_PENDING_ATTACHMENTS = 3
-
-/** Character cap for one text file inlined into the message content. */
-private const val MAX_ATTACHMENT_TEXT_CHARS = 20_000
 
 /** Role value of user rows in the session table (see SessionStore). */
 private const val STORED_ROLE_USER = "user"
@@ -454,7 +450,8 @@ class ChatViewModel(
 
     /**
      * Sends [text] plus the queued attachments. Text files are inlined into the message content
-     * (capped at [MAX_ATTACHMENT_TEXT_CHARS] each), images ride as binary [MessageAttachment]s.
+     * (capped at [ShopSettings.chatAttachmentTextChars] each), images ride as binary
+     * [MessageAttachment]s.
      * The pending list is cleared as soon as the message is dispatched; the stored files stay
      * because the persisted user message references them.
      */
@@ -470,14 +467,15 @@ class ChatViewModel(
         // Text files are inlined into the content (the provider also formats text attachments,
         // but the persisted turn and the KMP engine only see plain content). Images travel as
         // binary attachments, which both the provider and the runtime understand.
+        val attachmentTextChars = settings.chatAttachmentTextChars
         val content = buildString {
             append(text)
             val textRefs = pending.filter { it.isTextAttachment() }
             textRefs.forEach { ref ->
-                val inline = container.attachmentStore.readText(ref, MAX_ATTACHMENT_TEXT_CHARS)
+                val inline = container.attachmentStore.readText(ref, attachmentTextChars)
                 append("\n\n--- فایل: ${ref.fileName} ---\n")
                 if (inline is Outcome.Ok) {
-                    append(inline.value.take(MAX_ATTACHMENT_TEXT_CHARS))
+                    append(inline.value.take(attachmentTextChars))
                 } else {
                     append("(محتوای فایل خوانده نشد)")
                 }
@@ -505,7 +503,6 @@ class ChatViewModel(
             // insert could land after the full-history replace at the end of the turn and
             // duplicate the message (or re-create the rows it just wrote).
             runCatching { container.sessionStore.saveMessage(sessionId, userMessage) }
-            val provider = OpenAiCompatibleClient(container.logger)
             val extra = mutableListOf<AgentTool>()
             val openClients = mutableListOf<McpClient>()
             for (server in enabledMcpServers) {
@@ -517,6 +514,8 @@ class ChatViewModel(
                         if (headerName != null && !headerValue.isNullOrBlank()) mapOf(headerName to headerValue) else emptyMap()
                     },
                     logger = container.logger,
+                    maxPages = settings.mcpMaxPages,
+                    maxSseLines = settings.mcpMaxSseLines,
                 )
                 openClients += client
                 when (val init = client.initialize()) {
@@ -588,12 +587,17 @@ class ChatViewModel(
                 history = history,
                 systemPrompt = systemPrompt,
                 tools = tools,
+                maxSteps = settings.agentMaxSteps,
             )
             if (settings.runtimeEngine == "local") {
                 LocalHarnessRuntime(
                     gate = this@ChatViewModel,
                     audit = container.database.auditDao(),
                     logger = container.logger,
+                    contextMaxChars = settings.contextMaxChars,
+                    maxIdenticalCalls = settings.loopMaxIdenticalCalls,
+                    maxTotalCalls = settings.loopMaxTotalCalls,
+                    providerTextAttachmentChars = settings.providerTextAttachmentChars,
                 ).runTurn(request, sink)
             } else {
                 // One runtime per conversation (not per turn): its durable session keeps the
@@ -652,6 +656,8 @@ class ChatViewModel(
             model = key.model,
             logger = container.logger,
             recorder = recorder,
+            transcriptMaxChars = settings.transcriptMaxChars,
+            maxInputTextChars = settings.kmpInputTextChars,
         )
         kmpRuntime = created
         kmpRuntimeKey = key
@@ -743,6 +749,7 @@ class ChatViewModel(
             profile = profile,
             skillCatalog = container.skillCatalog,
             memoryDir = container.workspaceDir(appContext),
+            limits = settings,
         )
         val baseToolNames = base().map { it.name }
         return buildAgentTools(
@@ -755,6 +762,7 @@ class ChatViewModel(
             profile = profile,
             skillCatalog = container.skillCatalog,
             memoryDir = container.workspaceDir(appContext),
+            limits = settings,
             environment = AppEnvironment(
                 appVersion = "0.1.0",
                 packageName = appContext.packageName,

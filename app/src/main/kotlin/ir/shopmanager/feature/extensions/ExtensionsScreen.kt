@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -31,6 +32,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDefaults
@@ -58,6 +60,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.agent.plugin.InstalledPlugin
 import ir.shopmanager.agent.plugin.PluginManifest
 import ir.shopmanager.agent.plugin.PluginRegistry
+import ir.shopmanager.agent.skill.Skill
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.skill.SkillMeta
 
@@ -171,7 +174,7 @@ fun ExtensionsScreen(registry: PluginRegistry, skills: SkillCatalog) {
             item(key = "skills-title") { SectionTitle("مهارت‌ها (Skills)") }
             item(key = "skills-hint") {
                 Text(
-                    "مهارت یک دستورالعمل آماده است که دستیار در صورت نیاز آن را می‌خواند. متن آن را می‌توانی ببینی و مهارت‌های غیرساخته‌شده را حذف کنی.",
+                    "مهارت یک دستورالعمل آماده است که دستیار در صورت نیاز آن را می‌خواند. متن مهارت‌های همراه اپ را می‌توانی ویرایش کنی؛ ویرایش یک مهارت داخلی نسخهٔ اصلی را تا «بازگردانی پیش‌فرض» جایگزین می‌کند. مهارت‌های غیرساخته‌شده هم قابل حذف‌اند.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -190,8 +193,11 @@ fun ExtensionsScreen(registry: PluginRegistry, skills: SkillCatalog) {
                 SkillCard(
                     skill = skill,
                     builtin = skill.id in ui.builtinSkillIds,
+                    overridden = skill.id in ui.overriddenSkillIds,
                     busy = skill.id in ui.busy,
                     onShow = { vm.loadSkill(skill.id) },
+                    onEdit = { vm.editSkill(skill.id) },
+                    onReset = { vm.resetSkill(skill.id) },
                     onDelete = { deleteSkillTarget = skill.id },
                 )
             }
@@ -260,6 +266,14 @@ fun ExtensionsScreen(registry: PluginRegistry, skills: SkillCatalog) {
 
     ui.skillDialog?.let { dialog ->
         SkillInstructionsDialog(dialog = dialog, onDismiss = vm::dismissSkillDialog)
+    }
+
+    ui.skillEditor?.let { editor ->
+        SkillEditDialog(
+            editor = editor,
+            onSave = vm::saveSkill,
+            onDismiss = vm::dismissSkillEditor,
+        )
     }
 }
 
@@ -358,12 +372,16 @@ private fun AvailablePluginCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SkillCard(
     skill: SkillMeta,
     builtin: Boolean,
+    overridden: Boolean,
     busy: Boolean,
     onShow: () -> Unit,
+    onEdit: () -> Unit,
+    onReset: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -381,17 +399,30 @@ private fun SkillCard(
                 }
                 if (builtin) {
                     Text(
-                        "همراه اپ",
+                        if (overridden) "همراه اپ · ویرایش‌شده" else "همراه اپ",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (overridden) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
             TagChips(skill.tags)
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // FlowRow so the long Persian labels («بازگردانی پیش‌فرض») wrap instead of clipping.
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 OutlinedButton(onClick = onShow, enabled = !busy) { Text("نمایش متن") }
-                if (!builtin) {
+                OutlinedButton(onClick = onEdit, enabled = !busy) {
+                    Icon(Icons.Filled.Edit, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("ویرایش")
+                }
+                if (builtin) {
+                    if (overridden) {
+                        OutlinedButton(onClick = onReset, enabled = !busy) { Text("بازگردانی پیش‌فرض") }
+                    }
+                } else {
                     OutlinedButton(onClick = onDelete, enabled = !busy) {
                         Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                         Spacer(Modifier.width(6.dp))
@@ -402,6 +433,52 @@ private fun SkillCard(
             }
         }
     }
+}
+
+/**
+ * Edits the guidance text of one skill. Id and name are shown read-only so a built-in keeps its
+ * stable identity; for a built-in the note explains that the edit overrides the shipped text.
+ */
+@Composable
+private fun SkillEditDialog(editor: SkillEditor, onSave: (String) -> Unit, onDismiss: () -> Unit) {
+    var text by remember(editor.id) { mutableStateOf(editor.instructions) }
+    val tooLong = text.length > Skill.MAX_INSTRUCTION_CHARS
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("ویرایش مهارت: ${editor.name}") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                if (editor.builtin) {
+                    Text(
+                        "این مهارت همراه اپ نصب شده است. با ذخیره، نسخهٔ ویرایش‌شده جای نسخهٔ اصلی را می‌گیرد و تا «بازگردانی پیش‌فرض» استفاده می‌شود. شناسه و نام ثابت می‌مانند.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp),
+                    label = { Text("متن راهنما") },
+                    isError = tooLong,
+                    supportingText = {
+                        Text(
+                            "${text.length} از ${Skill.MAX_INSTRUCTION_CHARS} نویسه" +
+                                if (tooLong) "؛ متن بیش از حد بلند است." else "",
+                        )
+                    },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(text) }, enabled = text.isNotBlank() && !tooLong) { Text("ذخیره") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("انصراف") }
+        },
+    )
 }
 
 @Composable

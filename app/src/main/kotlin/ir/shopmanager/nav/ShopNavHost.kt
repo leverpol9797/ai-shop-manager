@@ -46,6 +46,7 @@ import ir.shopmanager.feature.extensions.ExtensionsScreen
 import ir.shopmanager.feature.permissions.AgentPermissionsScreen
 import ir.shopmanager.feature.providers.ProvidersScreen
 import ir.shopmanager.feature.settings.SettingsScreen
+import ir.shopmanager.feature.settings.SystemSettingsScreen
 import kotlinx.coroutines.launch
 
 enum class Dest(val route: String, val labelFa: String, val icon: ImageVector) {
@@ -64,6 +65,7 @@ object Routes {
     const val PROVIDERS = "providers"
     const val EXTENSIONS = "extensions"
     const val PERMISSIONS = "permissions"
+    const val SYSTEM = "system"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -149,6 +151,7 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                         onOpenProviders = { navController.navigate(Routes.PROVIDERS) },
                         onOpenExtensions = { navController.navigate(Routes.EXTENSIONS) },
                         onOpenPermissions = { navController.navigate(Routes.PERMISSIONS) },
+                        onOpenSystem = { navController.navigate(Routes.SYSTEM) },
                     )
                 }
                 composable(Routes.MCP) { McpServersScreen(container) }
@@ -157,6 +160,13 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                     ExtensionsScreen(container.pluginRegistry, container.skillCatalog)
                 }
                 composable(Routes.PERMISSIONS) { AgentPermissionsScreen() }
+                composable(Routes.SYSTEM) {
+                    SystemSettingsScreen(
+                        container = container,
+                        settings = settings,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
                 composable(
                     Routes.INVOICE,
                     arguments = listOf(androidx.navigation.navArgument("orderId") { type = androidx.navigation.NavType.LongType }),

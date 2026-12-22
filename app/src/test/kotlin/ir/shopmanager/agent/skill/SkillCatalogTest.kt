@@ -101,14 +101,107 @@ class SkillCatalogTest {
     }
 
     @Test
-    fun `upsert rejects a builtin id`() {
-        val catalog = SkillCatalog(MemorySkillStorage())
-        val builtin = catalog.get("persian-reply")!!
+    fun `upsert overrides a builtin and reset restores the shipped default`() {
+        val storage = MemorySkillStorage()
+        val catalog = SkillCatalog(storage)
+        val shipped = catalog.get("persian-reply")!!
 
-        val result = catalog.upsert(builtin.copy(instructions = "متن جایگزین"))
+        val override = shipped.copy(instructions = "متن جایگزین برای پاسخ فارسی.")
+        val result = catalog.upsert(override)
+
+        assertTrue(result is Outcome.Ok)
+        assertTrue(catalog.isOverridden("persian-reply"))
+        assertEquals("متن جایگزین برای پاسخ فارسی.", catalog.get("persian-reply")?.instructions)
+        // Id and name stay stable even though only the instructions were meant to change.
+        assertEquals(shipped.meta, catalog.get("persian-reply")?.meta)
+
+        val reset = catalog.resetToDefault("persian-reply")
+
+        assertTrue(reset is Outcome.Ok)
+        assertFalse(catalog.isOverridden("persian-reply"))
+        assertEquals(shipped, catalog.get("persian-reply"))
+        assertFalse(storage.text!!.contains("متن جایگزین"))
+    }
+
+    @Test
+    fun `builtin override persists across a new catalog instance`() {
+        val storage = MemorySkillStorage()
+        val first = SkillCatalog(storage)
+        first.upsert(first.get("safe-writes")!!.copy(instructions = "متن ویرایش‌شدهٔ نوشتن امن."))
+
+        val second = SkillCatalog(storage)
+
+        assertTrue(second.isOverridden("safe-writes"))
+        assertEquals("متن ویرایش‌شدهٔ نوشتن امن.", second.get("safe-writes")?.instructions)
+        assertEquals(
+            SkillCatalog.BUILTINS.first { it.meta.id == "safe-writes" }.meta.name,
+            second.get("safe-writes")?.meta?.name,
+        )
+    }
+
+    @Test
+    fun `invalid builtin override is rejected and keeps the default`() {
+        val catalog = SkillCatalog(MemorySkillStorage())
+        val shipped = catalog.get("persian-reply")!!
+
+        val result = catalog.upsert(shipped.copy(instructions = ""))
 
         assertTrue(result is Outcome.Err)
-        assertEquals(SkillCatalog.BUILTINS.first { it.meta.id == "persian-reply" }, catalog.get("persian-reply"))
+        assertEquals(shipped, catalog.get("persian-reply"))
+        assertFalse(catalog.isOverridden("persian-reply"))
+    }
+
+    @Test
+    fun `builtin override cannot rename the skill`() {
+        val catalog = SkillCatalog(MemorySkillStorage())
+        val shipped = catalog.get("persian-reply")!!
+
+        val result = catalog.upsert(shipped.copy(meta = shipped.meta.copy(name = "نام تازه")))
+
+        assertTrue(result is Outcome.Err)
+        assertEquals(shipped, catalog.get("persian-reply"))
+    }
+
+    @Test
+    fun `reset rejects unknown and custom ids`() {
+        val catalog = SkillCatalog(MemorySkillStorage())
+        catalog.upsert(skill(id = "plain-custom"))
+
+        assertTrue(catalog.resetToDefault("plain-custom") is Outcome.Err)
+        assertTrue(catalog.resetToDefault("no-such-skill") is Outcome.Err)
+        // A built-in that was never edited has nothing to reset.
+        assertTrue(catalog.resetToDefault("persian-reply") is Outcome.Err)
+    }
+
+    @Test
+    fun `a file written by an older version still loads its custom skills`() {
+        // Older files were a plain list of custom skills; built-ins were never written there.
+        val legacy = """
+            [{"meta":{"id":"legacy-skill","name":"قدیمی","description":"توضیح","version":"1.0.0"},
+              "instructions":"متن قدیمی"}]
+        """.trimIndent()
+        val catalog = SkillCatalog(MemorySkillStorage(legacy))
+
+        assertEquals("متن قدیمی", catalog.get("legacy-skill")?.instructions)
+        assertFalse(catalog.isOverridden("persian-reply"))
+    }
+
+    @Test
+    fun `custom skill behavior is unchanged next to overrides`() {
+        val storage = MemorySkillStorage()
+        val catalog = SkillCatalog(storage)
+        catalog.upsert(catalog.get("persian-reply")!!.copy(instructions = "ویرایش‌شده"))
+        catalog.upsert(skill(id = "price-helper", name = "قیمت"))
+        catalog.upsert(skill(id = "price-helper", name = "قیمت جدید"))
+
+        assertEquals("قیمت جدید", catalog.get("price-helper")?.meta?.name)
+        assertTrue(catalog.remove("price-helper") is Outcome.Ok)
+        assertNull(catalog.get("price-helper"))
+
+        val reloaded = SkillCatalog(storage)
+        assertTrue(reloaded.isOverridden("persian-reply"))
+        assertEquals("ویرایش‌شده", reloaded.get("persian-reply")?.instructions)
+        assertNull(reloaded.get("price-helper"))
     }
 
     @Test

@@ -23,6 +23,10 @@ import java.io.File
 class WorkspaceTools(
     workspaceDir: File,
     private val logger: AppLogger? = null,
+    private val maxReadBytes: Long = MAX_READ_BYTES,
+    private val maxWriteBytes: Int = MAX_WRITE_BYTES,
+    private val maxOverwriteBytes: Long = MAX_OVERWRITE_BYTES,
+    private val maxEntries: Int = MAX_ENTRIES,
 ) {
     private val root: File = workspaceDir.canonicalFile
     private val rootPrefix: String = root.path + File.separator
@@ -69,13 +73,13 @@ class WorkspaceTools(
             val entries = mutableListOf<String>()
             var truncated = false
             fun walk(dir: File, depth: Int) {
-                if (entries.size >= MAX_ENTRIES) {
+                if (entries.size >= owner.maxEntries) {
                     truncated = true
                     return
                 }
                 val children = dir.listFiles()?.sortedBy { it.name } ?: return
                 for (child in children) {
-                    if (entries.size >= MAX_ENTRIES) {
+                    if (entries.size >= owner.maxEntries) {
                         truncated = true
                         return
                     }
@@ -113,9 +117,9 @@ class WorkspaceTools(
             val file = owner.resolve(path) ?: return ToolResult("مسیر خارج از فضای کاری مجاز نیست: $path", true)
             if (!file.exists()) return ToolResult("فایلی در این مسیر نیست: $path", true)
             if (!file.isFile) return ToolResult("این مسیر فایل نیست: $path", true)
-            if (file.length() > MAX_READ_BYTES) {
+            if (file.length() > owner.maxReadBytes) {
                 val text = file.inputStream().use { stream ->
-                    val buffer = ByteArray(MAX_READ_BYTES.toInt())
+                    val buffer = ByteArray(owner.maxReadBytes.toInt())
                     var total = 0
                     while (total < buffer.size) {
                         val read = stream.read(buffer, total, buffer.size - total)
@@ -124,14 +128,11 @@ class WorkspaceTools(
                     }
                     String(buffer, 0, total, Charsets.UTF_8)
                 }
-                return ToolResult("$text\n… [ادامهٔ فایل خوانده نشد: بزرگ‌تر از ${MAX_READ_BYTES / 1024} کیلوبایت]")
+                return ToolResult("$text\n… [ادامهٔ فایل خوانده نشد: بزرگ‌تر از ${owner.maxReadBytes / 1024} کیلوبایت]")
             }
             return ToolResult(file.readText(Charsets.UTF_8))
         }
 
-        private companion object {
-            const val MAX_READ_BYTES = 64L * 1024
-        }
     }
 
     private class WriteTool(
@@ -156,13 +157,13 @@ class WorkspaceTools(
             val path = args["path"]?.jsonPrimitive?.content ?: return ToolResult("پارامتر path لازم است.", true)
             val content = args["content"]?.jsonPrimitive?.content ?: return ToolResult("پارامتر content لازم است.", true)
             if (owner.rejectsHidden(path)) return ToolResult("پوشه‌ها و فایل‌های پنهان مجاز نیستند: $path", true)
-            if (content.toByteArray(Charsets.UTF_8).size > MAX_WRITE_BYTES) {
-                return ToolResult("محتوا بیش از حد مجاز است (حداکثر ${MAX_WRITE_BYTES / 1024} کیلوبایت).", true)
+            if (content.toByteArray(Charsets.UTF_8).size > owner.maxWriteBytes) {
+                return ToolResult("محتوا بیش از حد مجاز است (حداکثر ${owner.maxWriteBytes / 1024} کیلوبایت).", true)
             }
             val file = owner.resolve(path) ?: return ToolResult("مسیر خارج از فضای کاری مجاز نیست: $path", true)
             if (file.isDirectory) return ToolResult("این مسیر یک پوشه است: $path", true)
-            if (file.exists() && file.length() > MAX_OVERWRITE_BYTES) {
-                return ToolResult("بازنویسی فایل بزرگ‌تر از ${MAX_OVERWRITE_BYTES / 1024} کیلوبایت مجاز نیست: $path", true)
+            if (file.exists() && file.length() > owner.maxOverwriteBytes) {
+                return ToolResult("بازنویسی فایل بزرگ‌تر از ${owner.maxOverwriteBytes / 1024} کیلوبایت مجاز نیست: $path", true)
             }
             val parent = file.parentFile
             if (parent != null && !parent.exists() && !parent.mkdirs()) {
@@ -179,8 +180,6 @@ class WorkspaceTools(
 
         private companion object {
             const val TAG = "WorkspaceTools"
-            const val MAX_WRITE_BYTES = 128 * 1024
-            const val MAX_OVERWRITE_BYTES = 256L * 1024
         }
     }
 
@@ -188,8 +187,12 @@ class WorkspaceTools(
     private fun readWorkspaceFile(): AgentTool = ReadTool(this)
     private fun writeWorkspaceFile(): AgentTool = WriteTool(this)
 
-    private companion object {
+    companion object {
+        /** Defaults of the constructor limits; the app passes the configured values. */
+        const val MAX_READ_BYTES = 64L * 1024
+        const val MAX_WRITE_BYTES = 128 * 1024
+        const val MAX_OVERWRITE_BYTES = 256L * 1024
         const val MAX_ENTRIES = 200
-        const val MAX_DEPTH = 12
+        private const val MAX_DEPTH = 12
     }
 }

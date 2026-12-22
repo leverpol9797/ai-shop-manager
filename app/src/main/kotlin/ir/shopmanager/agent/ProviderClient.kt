@@ -101,6 +101,8 @@ class OpenAiCompatibleClient(
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build(),
+    /** Per-file cap for inline text attachments; the app passes the configured limit. */
+    private val maxTextAttachmentChars: Int = MAX_TEXT_ATTACHMENT_CHARS,
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -182,7 +184,7 @@ class OpenAiCompatibleClient(
             put("model", model)
             put("temperature", temperature)
             put("stream", true)
-            putJsonArray("messages") { messages.forEach { add(it.toWire()) } }
+            putJsonArray("messages") { messages.forEach { add(it.toWire(maxTextAttachmentChars)) } }
             if (tools.isNotEmpty()) {
                 putJsonArray("tools") {
                     tools.forEach { t ->
@@ -292,7 +294,7 @@ class OpenAiCompatibleClient(
     }
 }
 
-private fun ChatMessage.toWire(): JsonObject = buildJsonObject {
+private fun ChatMessage.toWire(maxTextAttachmentChars: Int): JsonObject = buildJsonObject {
     put("role", role.name.lowercase())
     when (role) {
         Role.Tool -> {
@@ -321,7 +323,7 @@ private fun ChatMessage.toWire(): JsonObject = buildJsonObject {
             if (attachments.isEmpty()) {
                 put("content", content)
             } else {
-                putJsonArray("content") { addUserContentParts(content, attachments) }
+                putJsonArray("content") { addUserContentParts(content, attachments, maxTextAttachmentChars) }
             }
         }
         Role.System -> put("content", content)
@@ -340,15 +342,22 @@ private val TEXT_ATTACHMENT_MIMES = setOf(
     "application/xml",
 )
 
-/** Per-file cap for inline text attachments; anything longer is truncated with a notice. */
-private const val MAX_TEXT_ATTACHMENT_CHARS = 20_000
+/**
+ * Default per-file cap for inline text attachments; anything longer is truncated with a notice.
+ * The app passes [ir.shopmanager.data.local.ShopSettings.providerTextAttachmentChars] instead.
+ */
+const val MAX_TEXT_ATTACHMENT_CHARS = 20_000
 
 /**
  * Builds the `content` array of a user message: the message text first, then one part per
  * attachment. Images become `image_url` data URLs, text files become extra text parts and
  * anything else is replaced with a short notice. Attachment bytes never reach the logs.
  */
-private fun JsonArrayBuilder.addUserContentParts(text: String, attachments: List<MessageAttachment>) {
+private fun JsonArrayBuilder.addUserContentParts(
+    text: String,
+    attachments: List<MessageAttachment>,
+    maxTextAttachmentChars: Int,
+) {
     add(buildJsonObject {
         put("type", "text")
         put("text", text)
@@ -364,7 +373,7 @@ private fun JsonArrayBuilder.addUserContentParts(text: String, attachments: List
             })
             in TEXT_ATTACHMENT_MIMES -> add(buildJsonObject {
                 put("type", "text")
-                put("text", attachment.asTextPart())
+                put("text", attachment.asTextPart(maxTextAttachmentChars))
             })
             else -> add(buildJsonObject {
                 put("type", "text")
@@ -377,12 +386,12 @@ private fun JsonArrayBuilder.addUserContentParts(text: String, attachments: List
     }
 }
 
-/** The file header plus UTF-8 content, capped at [MAX_TEXT_ATTACHMENT_CHARS] characters. */
-private fun MessageAttachment.asTextPart(): String {
+/** The file header plus UTF-8 content, capped at [maxChars] characters. */
+private fun MessageAttachment.asTextPart(maxChars: Int): String {
     val decoded = bytes.toString(Charsets.UTF_8)
-    val body = if (decoded.length > MAX_TEXT_ATTACHMENT_CHARS) {
-        decoded.take(MAX_TEXT_ATTACHMENT_CHARS) +
-            "\n\n… متن کوتاه شد: فقط $MAX_TEXT_ATTACHMENT_CHARS نویسهٔ اول ارسال شد."
+    val body = if (decoded.length > maxChars) {
+        decoded.take(maxChars) +
+            "\n\n… متن کوتاه شد: فقط $maxChars نویسهٔ اول ارسال شد."
     } else {
         decoded
     }

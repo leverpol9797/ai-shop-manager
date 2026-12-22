@@ -23,6 +23,9 @@ data class WriteOutcome(val path: String, val additions: Int, val deletions: Int
 class DeveloperWorkspace(
     private val root: File,
     private val logger: AppLogger? = null,
+    private val maxSearchFiles: Int = MAX_SEARCH_FILES,
+    private val maxSearchBytes: Long = MAX_SEARCH_BYTES,
+    private val maxPatchBytes: Long = MAX_PATCH_BYTES,
 ) {
     private val canonicalRoot: File = root.canonicalFile
     private val rootPrefix: String = canonicalRoot.path + File.separator
@@ -109,10 +112,10 @@ class DeveloperWorkspace(
             files += base
         } else {
             fun walk(dir: File, depth: Int) {
-                if (files.size >= MAX_SEARCH_FILES || depth > MAX_DEPTH) return
+                if (files.size >= maxSearchFiles || depth > MAX_DEPTH) return
                 val children = dir.listFiles()?.sortedBy { it.name } ?: return
                 for (child in children) {
-                    if (files.size >= MAX_SEARCH_FILES) return
+                    if (files.size >= maxSearchFiles) return
                     if (child.name.startsWith(".")) continue
                     if (child.isDirectory) walk(child, depth + 1) else if (child.isFile) files += child
                 }
@@ -120,7 +123,7 @@ class DeveloperWorkspace(
             walk(base, 0)
         }
         outer@ for (file in files) {
-            if (file.length() > MAX_SEARCH_BYTES) continue
+            if (file.length() > maxSearchBytes) continue
             val bytes = file.readBytes()
             if (isBinary(bytes)) continue
             val lines = String(bytes, Charsets.UTF_8).split('\n')
@@ -138,7 +141,7 @@ class DeveloperWorkspace(
         val file = resolve(relative) ?: throw IllegalArgumentException("مسیر خارج از فضای کاری یا نامعتبر است: $relative")
         if (!file.exists()) throw IllegalArgumentException("فایلی در این مسیر نیست: $relative")
         if (!file.isFile) throw IllegalArgumentException("این مسیر فایل نیست: $relative")
-        if (file.length() > MAX_PATCH_BYTES) throw IllegalArgumentException("فایل برای اعمال تکه بیش از حد بزرگ است.")
+        if (file.length() > maxPatchBytes) throw IllegalArgumentException("فایل برای اعمال تکه بیش از حد بزرگ است.")
         val oldText = file.readText(Charsets.UTF_8)
         val newText = UnifiedDiff.apply(oldText, patch).getOrElse { throw IllegalArgumentException(it.message ?: "اعمال تکه ممکن نشد.") }
         val diff = UnifiedDiff.create(relativeOf(file), oldText, newText)
@@ -154,7 +157,7 @@ class DeveloperWorkspace(
         val file = resolve(relative) ?: throw IllegalArgumentException("مسیر خارج از فضای کاری یا نامعتبر است: $relative")
         if (!file.exists()) throw IllegalArgumentException("فایلی در این مسیر نیست: $relative")
         if (!file.isFile) throw IllegalArgumentException("این مسیر فایل نیست: $relative")
-        if (file.length() > MAX_PATCH_BYTES) throw IllegalArgumentException("فایل برای اعمال تکه بیش از حد بزرگ است.")
+        if (file.length() > maxPatchBytes) throw IllegalArgumentException("فایل برای اعمال تکه بیش از حد بزرگ است.")
         val oldBytes = file.readBytes()
         val currentHash = sha256(oldBytes)
         if (!currentHash.equals(expectedHash.trim(), ignoreCase = true)) {
@@ -221,13 +224,14 @@ class DeveloperWorkspace(
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    private companion object {
-        const val TAG = "DeveloperWorkspace"
-        const val MAX_PATH_CHARS = 1024
-        const val MAX_DEPTH = 16
+    companion object {
+        /** Defaults of the constructor limits; the app passes the configured values. */
         const val MAX_SEARCH_FILES = 2000
         const val MAX_SEARCH_BYTES = 1024L * 1024
-        const val MAX_MATCH_CHARS = 300
         const val MAX_PATCH_BYTES = 1024L * 1024
+        private const val TAG = "DeveloperWorkspace"
+        private const val MAX_PATH_CHARS = 1024
+        private const val MAX_DEPTH = 16
+        private const val MAX_MATCH_CHARS = 300
     }
 }

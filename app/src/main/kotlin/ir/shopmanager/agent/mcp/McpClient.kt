@@ -52,6 +52,8 @@ class McpClient(
     private val headers: () -> Map<String, String>,
     private val httpClient: OkHttpClient = defaultClient(),
     private val logger: AppLogger? = null,
+    private val maxPages: Int = MAX_PAGES,
+    private val maxSseLines: Int = MAX_SSE_LINES,
 ) {
     private val endpoint: String = normalizeBaseUrl(baseUrl)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -120,8 +122,8 @@ class McpClient(
             cursor = result["nextCursor"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             pages++
             if (cursor == null) break
-            if (pages >= MAX_PAGES) {
-                logger?.w("MCP", "tools/list stopped after $MAX_PAGES pages")
+            if (pages >= maxPages) {
+                logger?.w("MCP", "tools/list stopped after $maxPages pages")
                 break
             }
         }
@@ -281,7 +283,7 @@ class McpClient(
         val source = body.source()
         val data = StringBuilder()
         var lines = 0
-        while (lines < MAX_SSE_LINES) {
+        while (lines < maxSseLines) {
             val line = source.readUtf8Line() ?: break
             lines++
             when {
@@ -398,8 +400,9 @@ class McpClient(
         private const val SESSION_HEADER = "Mcp-Session-Id"
         private const val PROTOCOL_HEADER = "MCP-Protocol-Version"
         private const val ACCEPT = "application/json, text/event-stream"
-        private const val MAX_PAGES = 20
-        private const val MAX_SSE_LINES = 20_000
+        /** Defaults of the constructor limits; the app passes the configured values. */
+        const val MAX_PAGES = 20
+        const val MAX_SSE_LINES = 20_000
         private const val CLOSED_MESSAGE = "اتصال MCP بسته شده است."
         private const val INVALID_URL_MESSAGE = "آدرس سرور MCP معتبر نیست. آدرس کامل با https لازم است."
         private val JSON_MEDIA_TYPE: MediaType = "application/json".toMediaType()

@@ -2,6 +2,7 @@ package ir.shopmanager.agent.skill
 
 import ir.shopmanager.core.common.AppError
 import ir.shopmanager.core.common.Outcome
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -71,17 +72,41 @@ class FileSkillStorage(dir: File) : SkillStorage {
 }
 
 /**
- * The set of loadable skills: built-in packages compiled into the app plus custom ones persisted
- * through [storage].
+ * On-disk shape of the catalog file.
  *
- * Built-ins always exist and cannot be replaced or removed; a custom skill with the id of a
- * built-in is rejected. Upserting an existing custom id updates it in place. Validation happens
- * before anything is stored, and a failed write rolls the in-memory change back, so the catalog
- * never diverges from what is on disk.
+ * Custom skills and built-in overrides are kept in separate lists so loading can tell them
+ * apart: an override is applied on top of the shipped built-in while a custom skill is added
+ * as-is. [version] leaves room for a future migration.
+ */
+@Serializable
+private data class StoredSkills(
+    val version: Int = 1,
+    val custom: List<Skill> = emptyList(),
+    val overrides: List<Skill> = emptyList(),
+)
+
+/**
+ * The set of loadable skills: built-in packages compiled into the app, optional user overrides
+ * of those built-ins, and custom ones, all persisted through [storage].
+ *
+ * Built-ins always exist and cannot be removed, but their guidance text can be replaced with
+ * [upsert]; [resetToDefault] drops the override and restores the shipped skill. Overrides are
+ * stored apart from custom skills so [load] applies them on top of the built-ins instead of
+ * silently dropping them on restart. Upserting an existing custom id updates it in place.
+ * Validation happens before anything is stored, and a failed write rolls the in-memory change
+ * back, so the catalog never diverges from what is on disk. All access is guarded by one lock.
  */
 class SkillCatalog(private val storage: SkillStorage) {
     private val lock = Any()
+
+    /** Resolved view: built-ins with their overrides applied, plus custom skills. */
     private val skills = LinkedHashMap<String, Skill>()
+
+    /** Non-built-in skills, stored as-is. */
+    private val custom = LinkedHashMap<String, Skill>()
+
+    /** Overrides of built-in ids, applied on top of [BUILTINS] when loading. */
+    private val overrides = LinkedHashMap<String, Skill>()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
     private val serializer = ListSerializer(Skill.serializer())
 
@@ -95,35 +120,92 @@ class SkillCatalog(private val storage: SkillStorage) {
     /** The full skill for [id], or null when nothing has that id. */
     fun get(id: String): Skill? = synchronized(lock) { skills[id] }
 
+    /** True when [id] is a shipped built-in that the user has overridden. */
+    fun isOverridden(id: String): Boolean = synchronized(lock) { id in overrides }
+
     /**
-     * Adds a skill or updates the custom skill with the same id.
-     * Returns [Outcome.Err] for an invalid skill, a built-in id, or a storage failure.
+     * Adds a skill, updates the custom skill with the same id, or overrides a built-in.
+     *
+     * A built-in keeps its id and name: an upsert whose id is built in is accepted only when
+     * the name still matches the shipped one, and it is stored as an override that
+     * [resetToDefault] can drop. Returns [Outcome.Err] for an invalid skill, a built-in id with
+     * a changed name, or a storage failure.
      */
     fun upsert(skill: Skill): Outcome<Unit> = synchronized(lock) {
         val errors = skill.validate()
         if (errors.isNotEmpty()) return Outcome.Err(AppError.Unknown(errors.joinToString(" ")))
         val id = skill.meta.id
         if (isBuiltin(id)) {
-            return Outcome.Err(AppError.Unknown("شناسهٔ «$id» مخصوص مهارت داخلی است و قابل تغییر نیست."))
+            val shipped = BUILTINS.first { it.meta.id == id }
+            if (skill.meta.name != shipped.meta.name) {
+                return Outcome.Err(
+                    AppError.Unknown("نام مهارت داخلی «$id» قابل تغییر نیست؛ فقط متن راهنما را می‌توان ویرایش کرد."),
+                )
+            }
+            val previousOverride = overrides[id]
+            overrides[id] = skill
+            skills[id] = skill
+            val saved = persist()
+            if (saved is Outcome.Err) {
+                if (previousOverride == null) {
+                    overrides.remove(id)
+                    skills[id] = shipped
+                } else {
+                    overrides[id] = previousOverride
+                    skills[id] = previousOverride
+                }
+            }
+            return saved
         }
-        val previous = skills[id]
+        val previous = custom[id]
+        custom[id] = skill
         skills[id] = skill
         val saved = persist()
         if (saved is Outcome.Err) {
-            if (previous == null) skills.remove(id) else skills[id] = previous
+            if (previous == null) {
+                custom.remove(id)
+                skills.remove(id)
+            } else {
+                custom[id] = previous
+                skills[id] = previous
+            }
         }
         saved
     }
 
-    /** Removes a custom skill. Built-ins and unknown ids are rejected. */
+    /**
+     * Drops the user override of a built-in and restores the shipped version.
+     * Returns [Outcome.Err] for a non-built-in id or a storage failure.
+     */
+    fun resetToDefault(id: String): Outcome<Unit> = synchronized(lock) {
+        val shipped = BUILTINS.firstOrNull { it.meta.id == id }
+            ?: return Outcome.Err(AppError.Unknown("مهارت «$id» داخلی نیست و پیش‌فرضی ندارد."))
+        if (id !in overrides) {
+            return Outcome.Err(AppError.NotFound("مهارت داخلی «$id» ویرایش نشده و همان پیش‌فرض است."))
+        }
+        val previousOverride = overrides.remove(id) ?: return Outcome.Err(AppError.NotFound("پیش‌فرض مهارت «$id» پیدا نشد."))
+        skills[id] = shipped
+        val saved = persist()
+        if (saved is Outcome.Err) {
+            overrides[id] = previousOverride
+            skills[id] = previousOverride
+        }
+        saved
+    }
+
+    /** Removes a custom skill. Built-ins and unknown ids are rejected; use [resetToDefault] for those. */
     fun remove(id: String): Outcome<Unit> = synchronized(lock) {
         if (isBuiltin(id)) {
-            return Outcome.Err(AppError.Unknown("مهارت داخلی «$id» قابل حذف نیست."))
+            return Outcome.Err(AppError.Unknown("مهارت داخلی «$id» قابل حذف نیست؛ برای برگشت به نسخهٔ اصلی آن را بازگردانی کن."))
         }
-        val previous = skills.remove(id)
+        val previous = custom.remove(id)
             ?: return Outcome.Err(AppError.NotFound("مهارتی با شناسهٔ «$id» پیدا نشد."))
+        skills.remove(id)
         val saved = persist()
-        if (saved is Outcome.Err) skills[id] = previous
+        if (saved is Outcome.Err) {
+            custom[id] = previous
+            skills[id] = previous
+        }
         saved
     }
 
@@ -143,25 +225,49 @@ class SkillCatalog(private val storage: SkillStorage) {
 
     private fun isBuiltin(id: String): Boolean = BUILTINS.any { it.meta.id == id }
 
-    /** Built-ins first, then valid custom skills from storage; a built-in id always wins. */
+    /**
+     * Rebuilds the in-memory view: shipped built-ins first, then valid overrides applied on
+     * top of them, then valid custom skills. A file from an older version (a plain list of
+     * custom skills) is still read.
+     */
     private fun load() = synchronized(lock) {
         skills.clear()
+        custom.clear()
+        overrides.clear()
         BUILTINS.forEach { skills[it.meta.id] = it }
         val raw = runCatching { storage.read() }.getOrNull()
         if (raw.isNullOrBlank()) return
-        val stored = runCatching { json.decodeFromString(serializer, raw) }.getOrDefault(emptyList())
-        for (skill in stored) {
-            if (skill.meta.id in skills) continue
+        val stored = runCatching { json.decodeFromString(StoredSkills.serializer(), raw) }.getOrNull()
+            ?: StoredSkills(
+                custom = runCatching { json.decodeFromString(serializer, raw) }.getOrDefault(emptyList()),
+            )
+        for (skill in stored.overrides) {
+            val id = skill.meta.id
+            if (!isBuiltin(id) || id in overrides) continue
             if (skill.validate().isNotEmpty()) continue
-            skills[skill.meta.id] = skill
+            // Keep the shipped id and name: an override only replaces the guidance content.
+            val shipped = BUILTINS.first { it.meta.id == id }
+            val applied = skill.copy(meta = skill.meta.copy(id = shipped.meta.id, name = shipped.meta.name))
+            overrides[id] = applied
+            skills[id] = applied
+        }
+        for (skill in stored.custom) {
+            val id = skill.meta.id
+            if (isBuiltin(id) || id in custom) continue
+            if (skill.validate().isNotEmpty()) continue
+            custom[id] = skill
+            skills[id] = skill
         }
     }
 
-    /** Writes only custom skills; built-ins come from code and must not be frozen into the file. */
+    /**
+     * Writes custom skills and built-in overrides to storage, each in its own list so a restart
+     * can tell them apart. Shipped built-ins themselves are never frozen into the file.
+     */
     private fun persist(): Outcome<Unit> {
-        val custom = skills.values.filter { skill -> !isBuiltin(skill.meta.id) }
         return try {
-            storage.write(json.encodeToString(serializer, custom))
+            val stored = StoredSkills(custom = custom.values.toList(), overrides = overrides.values.toList())
+            storage.write(json.encodeToString(StoredSkills.serializer(), stored))
             Outcome.Ok(Unit)
         } catch (e: Exception) {
             Outcome.Err(AppError.Unknown("ذخیرهٔ مهارت‌ها ممکن نشد: ${e.message ?: "خطای ناشناخته"}"))

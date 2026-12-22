@@ -27,9 +27,12 @@ data class TrimResult(
  * - the system prompt is not part of the history (it is passed separately), so it is never touched.
  *
  * Size is estimated from message content plus tool-call names and arguments.
+ *
+ * [maxChars] defaults to the old constant; the app passes the user's configured limit from
+ * [ir.shopmanager.data.local.ShopSettings.contextMaxChars].
  */
 class ContextBudget(
-    private val maxChars: Int = 60_000,
+    private val maxChars: Int = DEFAULT_MAX_CHARS,
     private val keepRecent: Int = 12,
 ) {
     fun trim(history: List<ChatMessage>): TrimResult {
@@ -120,5 +123,10 @@ class ContextBudget(
             }
         }
         return result
+    }
+
+    companion object {
+        /** Default character budget, kept equal to [SystemLimits.CONTEXT_MAX_CHARS]'s default. */
+        const val DEFAULT_MAX_CHARS = 60_000
     }
 }

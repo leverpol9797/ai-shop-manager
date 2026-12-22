@@ -7,6 +7,8 @@ import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.Outcome
 import ir.shopmanager.data.secure.SecretStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * CRUD over the registered MCP servers plus connection checks.
@@ -19,6 +21,8 @@ class McpServerRepository(
     private val dao: McpServerDao,
     private val secretStore: SecretStore,
     private val logger: AppLogger? = null,
+    /** The live settings flow; the MCP client limits of each connection are read from it. */
+    private val settings: Flow<ShopSettings> = flowOf(ShopSettings()),
 ) {
     val servers: Flow<List<McpServerEntity>> = dao.observeAll()
 
@@ -99,12 +103,16 @@ class McpServerRepository(
     private suspend fun <T> withClient(server: McpServerEntity, block: suspend (McpClient) -> Outcome<T>): Outcome<T> {
         val headerName = server.headerName?.takeIf { it.isNotBlank() }
         val headerValue = headerName?.let { secretStore.get(headerKey(server.id)) }
+        // One snapshot per client: the limits are fixed for the lifetime of this connection.
+        val limits = settings.first()
         val client = McpClient(
             baseUrl = server.url,
             headers = {
                 if (headerName != null && !headerValue.isNullOrBlank()) mapOf(headerName to headerValue) else emptyMap()
             },
             logger = logger,
+            maxPages = limits.mcpMaxPages,
+            maxSseLines = limits.mcpMaxSseLines,
         )
         return try {
             block(client)

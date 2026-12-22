@@ -4,6 +4,7 @@ import ir.shopmanager.AppContainer
 import ir.shopmanager.data.woo.WooStore
 import ir.shopmanager.agent.net.HttpFetchTool
 import ir.shopmanager.agent.net.JsonTool
+import ir.shopmanager.agent.shell.ShellPolicy
 import ir.shopmanager.agent.shell.ShellTool
 import ir.shopmanager.agent.shell.WorkspaceTools
 import ir.shopmanager.agent.dev.DevTools
@@ -22,6 +23,7 @@ import ir.shopmanager.agent.shop.WooWriteTools
 import ir.shopmanager.core.common.JalaliDate
 import ir.shopmanager.core.common.Outcome
 import ir.shopmanager.data.local.AuditEntry
+import ir.shopmanager.data.local.ShopSettings
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -268,6 +270,7 @@ fun buildAgentTools(
     memoryDir: File? = null,
     environment: AppEnvironment? = null,
     toolRegistry: ToolRegistry? = container.toolRegistry,
+    limits: ShopSettings = ShopSettings(),
 ): List<AgentTool> {
     val tools = mutableListOf<AgentTool>()
     container.wooStore(storeUrl)?.let { store ->
@@ -279,20 +282,40 @@ fun buildAgentTools(
     // store is configured, and let the tool report an empty table as such.
     tools += GeneralTools(auditReader = { container.database.auditDao().recent(AUDIT_TOOL_LIMIT).first() }).all()
     tools += JsonTool()
-    tools += HttpFetchTool(logger = container.logger)
+    tools += HttpFetchTool(logger = container.logger, maxBytes = limits.httpFetchMaxBytes)
     if (profile == AgentProfile.Developer) {
-        val workspace = DeveloperWorkspace(workspaceDir, container.logger)
+        val workspace = DeveloperWorkspace(
+            workspaceDir,
+            container.logger,
+            maxSearchFiles = limits.devSearchMaxFiles,
+            maxSearchBytes = limits.devSearchMaxBytes,
+            maxPatchBytes = limits.devPatchMaxBytes,
+        )
         tools += DevTools(workspace).all()
         if (terminalEnabled) {
-            tools += ShellTool(workspaceDir, logger = container.logger)
-            tools += WorkspaceTools(workspaceDir, logger = container.logger).all()
+            tools += ShellTool(
+                workspaceDir,
+                policy = ShellPolicy(
+                    timeoutMs = limits.shellTimeoutMs,
+                    maxOutputBytes = limits.shellMaxOutputBytes,
+                ),
+                logger = container.logger,
+            )
+            tools += WorkspaceTools(
+                workspaceDir,
+                logger = container.logger,
+                maxReadBytes = limits.workspaceMaxReadBytes,
+                maxWriteBytes = limits.workspaceMaxWriteBytes,
+                maxOverwriteBytes = limits.workspaceMaxOverwriteBytes,
+                maxEntries = limits.workspaceMaxEntries,
+            ).all()
         }
     }
     skillCatalog?.let { tools += SkillTools(it).all() }
     environment?.let { env ->
         tools += SelfTools { env }.all()
     }
-    memoryDir?.let { dir -> tools += MemoryTools(MemoryStore(dir)).all() }
+    memoryDir?.let { dir -> tools += MemoryTools(MemoryStore(dir, maxBytes = limits.memoryMaxBytes)).all() }
     // Plugin tools live in the central registry (registered by enabled extensions); expose them
     // to the agent through the same path as caller-supplied tools.
     toolRegistry?.let { registry -> registry.list().forEach { tools += RegisteredAgentTool(registry, it) } }

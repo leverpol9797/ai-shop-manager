@@ -178,13 +178,14 @@ class HttpFetchTool(
         return total
     }
 
-    private companion object {
-        const val TAG = "HttpFetchTool"
-        const val TIMEOUT_SECONDS = 20L
+    companion object {
+        /** Default body cap; the app passes the configured limit. */
         const val DEFAULT_MAX_BYTES = 65_536
-        const val USER_AGENT = "ShopManager/0.1 (Android)"
-        const val ACCEPT = "text/html,application/json,text/plain"
-        const val TRUNCATION_MARKER = "… [محتوا بریده شد]"
+        private const val TAG = "HttpFetchTool"
+        private const val TIMEOUT_SECONDS = 20L
+        private const val USER_AGENT = "ShopManager/0.1 (Android)"
+        private const val ACCEPT = "text/html,application/json,text/plain"
+        private const val TRUNCATION_MARKER = "… [محتوا بریده شد]"
     }
 }
 

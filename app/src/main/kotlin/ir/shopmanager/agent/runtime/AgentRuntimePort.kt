@@ -37,6 +37,7 @@ data class TurnRequest(
     val history: MutableList<ChatMessage>,
     val systemPrompt: String,
     val tools: List<AgentTool>,
+    /** Model <-> tool rounds per turn; the app passes the configured limit. */
     val maxSteps: Int = 6,
 )
 
@@ -78,12 +79,17 @@ class LocalHarnessRuntime(
     private val gate: ApprovalGate,
     private val audit: AuditDao?,
     private val logger: AppLogger? = null,
+    /** Character budget for the model history; the app passes the configured limit. */
+    private val contextMaxChars: Int = ir.shopmanager.agent.loop.ContextBudget.DEFAULT_MAX_CHARS,
+    private val maxIdenticalCalls: Int = 3,
+    private val maxTotalCalls: Int = 40,
+    private val providerTextAttachmentChars: Int = 20_000,
 ) : AgentRuntimePort {
     override val engineId: String = "local-harness"
 
-    private val provider = OpenAiCompatibleClient(logger)
-    private val loopGuard = ir.shopmanager.agent.loop.LoopGuard()
-    private val contextBudget = ir.shopmanager.agent.loop.ContextBudget()
+    private val provider = OpenAiCompatibleClient(logger, maxTextAttachmentChars = providerTextAttachmentChars)
+    private val loopGuard = ir.shopmanager.agent.loop.LoopGuard(maxIdenticalCalls, maxTotalCalls)
+    private val contextBudget = ir.shopmanager.agent.loop.ContextBudget(maxChars = contextMaxChars)
     private var stopped = false
 
     /**

@@ -61,7 +61,7 @@ class AppContainer(private val context: Context) {
 
     /** MCP server registry (Room rows) with header secrets in the Keystore. */
     val mcpServerRepository: McpServerRepository by lazy {
-        McpServerRepository(database.mcpServerDao(), secretStore, logger)
+        McpServerRepository(database.mcpServerDao(), secretStore, logger, settingsRepository.settings)
     }
 
     /** Saved model-service profiles; one is active and mirrors into settings + the legacy key slot. */

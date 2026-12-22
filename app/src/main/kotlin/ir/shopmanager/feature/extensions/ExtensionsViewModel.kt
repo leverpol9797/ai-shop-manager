@@ -22,22 +22,34 @@ data class SkillInstructions(
     val text: String,
 )
 
+/** Editable copy of one skill's guidance text; only built-in skills open this dialog today. */
+data class SkillEditor(
+    val id: String,
+    val name: String,
+    val instructions: String,
+    val builtin: Boolean,
+)
+
 /**
  * Everything the extensions screen renders.
  *
  * [busy] holds the ids (plugin or skill) whose action is running right now, so
  * each card can show its own spinner and disable its own buttons.
  * [builtinSkillIds] marks the skills shipped with the app, which cannot be deleted.
+ * [overriddenSkillIds] marks the built-ins whose shipped text the user replaced; they can be
+ * reset to the default instead.
  */
 data class ExtensionsUi(
     val plugins: List<InstalledPlugin> = emptyList(),
     val available: List<PluginManifest> = emptyList(),
     val skills: List<SkillMeta> = emptyList(),
     val builtinSkillIds: Set<String> = emptySet(),
+    val overriddenSkillIds: Set<String> = emptySet(),
     val busy: Set<String> = emptySet(),
     val message: String? = null,
     val messageIsError: Boolean = false,
     val skillDialog: SkillInstructions? = null,
+    val skillEditor: SkillEditor? = null,
     val loaded: Boolean = false,
 )
 
@@ -65,11 +77,13 @@ class ExtensionsViewModel(
     fun refresh() {
         val installed = registry.installed()
         val installedIds = installed.map { it.manifest.id }.toSet()
+        val builtinIds = SkillCatalog.BUILTINS.map { it.meta.id }.toSet()
         _ui.value = _ui.value.copy(
             plugins = installed,
             available = registry.discovered().filterNot { it.id in installedIds },
             skills = skills.all(),
-            builtinSkillIds = SkillCatalog.BUILTINS.map { it.meta.id }.toSet(),
+            builtinSkillIds = builtinIds,
+            overriddenSkillIds = builtinIds.filterTo(mutableSetOf()) { skills.isOverridden(it) },
             loaded = true,
         )
     }
@@ -133,8 +147,57 @@ class ExtensionsViewModel(
         skills.remove(id).toResult("مهارت حذف شد.")
     }
 
+    /** Opens the edit dialog for [id], pre-filled with its current guidance text. */
+    fun editSkill(id: String) {
+        if (id in _ui.value.busy) return
+        val skill = skills.get(id)
+        if (skill == null) {
+            _ui.value = _ui.value.copy(
+                message = "مهارتی با شناسهٔ «$id» پیدا نشد.",
+                messageIsError = true,
+            )
+            return
+        }
+        _ui.value = _ui.value.copy(
+            skillEditor = SkillEditor(
+                id = skill.meta.id,
+                name = skill.meta.name,
+                instructions = skill.instructions,
+                builtin = skill.meta.id in _ui.value.builtinSkillIds,
+            ),
+            message = null,
+        )
+    }
+
+    /**
+     * Saves the edited guidance text. For a built-in only the instructions change: id and name
+     * stay as shipped, and the result is stored as an override until [resetSkill].
+     */
+    fun saveSkill(instructions: String) {
+        val editor = _ui.value.skillEditor ?: return
+        val current = skills.get(editor.id) ?: return
+        val updated = current.copy(instructions = instructions)
+        val successMessage = if (editor.builtin) {
+            "متن مهارت داخلی ذخیره شد؛ تا بازگردانی، نسخهٔ ویرایش‌شده استفاده می‌شود."
+        } else {
+            "مهارت ذخیره شد."
+        }
+        runAction(editor.id, onSuccess = { _ui.value = _ui.value.copy(skillEditor = null) }) {
+            skills.upsert(updated).toResult(successMessage)
+        }
+    }
+
+    /** Restores a built-in skill to the version shipped with the app. */
+    fun resetSkill(id: String) = runAction(id) {
+        skills.resetToDefault(id).toResult("مهارت به پیش‌فرض بازگردانده شد.")
+    }
+
     fun dismissSkillDialog() {
         _ui.value = _ui.value.copy(skillDialog = null)
+    }
+
+    fun dismissSkillEditor() {
+        _ui.value = _ui.value.copy(skillEditor = null)
     }
 
     // ---- shared ----
@@ -147,9 +210,10 @@ class ExtensionsViewModel(
      * Runs one registry/catalog mutation for [id]: marks it busy, records the
      * outcome message and reloads the lists afterwards. The reload also covers
      * operations that report nothing (enable/disable/uninstall) and partial
-     * effects of a failed install.
+     * effects of a failed install. [onSuccess] runs on the main thread only when
+     * the action reported success.
      */
-    private fun runAction(id: String, block: suspend () -> ActionResult) {
+    private fun runAction(id: String, onSuccess: () -> Unit = {}, block: suspend () -> ActionResult) {
         if (id in _ui.value.busy) return
         _ui.value = _ui.value.copy(busy = _ui.value.busy + id, message = null)
         viewModelScope.launch {
@@ -160,6 +224,7 @@ class ExtensionsViewModel(
                 message = result.message,
                 messageIsError = result.isError,
             )
+            if (!result.isError) onSuccess()
             refresh()
         }
     }

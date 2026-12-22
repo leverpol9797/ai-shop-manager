@@ -20,7 +20,11 @@ import ir.shopmanager.agent.Role
  */
 object TranscriptBudget {
 
-    /** Default cap in characters, the same order of magnitude as [ir.shopmanager.agent.loop.ContextBudget]. */
+    /**
+     * Default cap in characters, the same order of magnitude as
+     * [ir.shopmanager.agent.loop.ContextBudget]. The app passes the configured
+     * [ir.shopmanager.data.local.ShopSettings.transcriptMaxChars] to [trim] instead.
+     */
     const val MAX_CHARS: Int = 60_000
 
     /** Persian marker put before the kept part when older messages were dropped. */

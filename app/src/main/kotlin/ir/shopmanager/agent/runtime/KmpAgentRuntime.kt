@@ -79,6 +79,10 @@ class KmpAgentRuntime(
     private val logger: AppLogger? = null,
     /** Audit sink for tool calls the runtime dispatches; null keeps the adapter silent. */
     private val recorder: AuditRecorder? = null,
+    /** Character budget of the flattened first-turn transcript; the app passes the configured limit. */
+    private val transcriptMaxChars: Int = TranscriptBudget.MAX_CHARS,
+    /** Per-file cap for text attachments sent as input parts; the app passes the configured limit. */
+    private val maxInputTextChars: Int = MAX_INPUT_TEXT_CHARS,
 ) : AgentRuntimePort {
 
     override val engineId: String = ENGINE_ID
@@ -265,7 +269,7 @@ class KmpAgentRuntime(
             // local harness only), so cap it here. The trigger message is outside the prefix and
             // can never be trimmed.
             val earlier = history.subList(0, triggerIndex).filter { it.role != Role.System }
-            val budgeted = TranscriptBudget.trim(earlier)
+            val budgeted = TranscriptBudget.trim(earlier, maxChars = transcriptMaxChars)
             if (budgeted.trimmed) {
                 logger?.i("KmpRuntime", "transcript trimmed: ${budgeted.droppedCount} older messages dropped")
             }
@@ -292,8 +296,8 @@ class KmpAgentRuntime(
         in IMAGE_INPUT_MIMES -> InputPart.Image(bytes, mimeType.lowercase())
         in TEXT_INPUT_MIMES -> {
             val decoded = bytes.toString(Charsets.UTF_8)
-            val body = if (decoded.length > MAX_INPUT_TEXT_CHARS) {
-                decoded.take(MAX_INPUT_TEXT_CHARS) + "\n\n… متن کوتاه شد."
+            val body = if (decoded.length > maxInputTextChars) {
+                decoded.take(maxInputTextChars) + "\n\n… متن کوتاه شد."
             } else {
                 decoded
             }
@@ -495,8 +499,8 @@ class KmpAgentRuntime(
         /** Plain-text document mimes that are sent as text parts; shared with the error message. */
         private val TEXT_INPUT_MIMES = AttachmentInputRules.acceptedTextMimes
 
-        /** Per-file cap for text attachments sent to the runtime. */
-        private const val MAX_INPUT_TEXT_CHARS = 20_000
+        /** Default per-file cap for text attachments sent to the runtime; overridable per instance. */
+        const val MAX_INPUT_TEXT_CHARS = 20_000
 
         /** Persian text for the runtime error codes this adapter expects. */
         private val errorMessagesFa: Map<String, String> = buildMap {

@@ -46,6 +46,7 @@ fun SettingsScreen(
     onOpenProviders: () -> Unit = {},
     onOpenExtensions: () -> Unit = {},
     onOpenPermissions: () -> Unit = {},
+    onOpenSystem: () -> Unit = {},
 ) {
     val vm: SettingsViewModel = viewModel { SettingsViewModel(container, settings) }
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -235,6 +236,27 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+        }
+
+        item { HorizontalDivider() }
+        item { SectionTitle("تنظیمات سیستمی") }
+        item {
+            Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSystem)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("سقف‌ها و محدودیت‌های زمان اجرا", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "بودجهٔ زمینه، گام‌های حلقه، تلاش دوباره، مهلت ترمینال، حجم فایل، شبکه و پیوست‌ها",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("‹", style = MaterialTheme.typography.titleLarge)
                 }
             }
         }
