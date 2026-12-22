@@ -26,6 +26,7 @@ import cc.noharry.agent.spi.reliability.RuntimeErrorCode
 import cc.noharry.agent.store.file.engine.FlogSessionStore
 import ir.shopmanager.agent.AgentTool
 import ir.shopmanager.agent.ApprovalDecision
+import ir.shopmanager.agent.AuditRecorder
 import ir.shopmanager.agent.ApprovalGate
 import ir.shopmanager.agent.ChatMessage
 import ir.shopmanager.agent.PendingApproval
@@ -76,6 +77,8 @@ class KmpAgentRuntime(
     private val baseUrl: String,
     private val model: String,
     private val logger: AppLogger? = null,
+    /** Audit sink for tool calls the runtime dispatches; null keeps the adapter silent. */
+    private val recorder: AuditRecorder? = null,
 ) : AgentRuntimePort {
 
     override val engineId: String = ENGINE_ID
@@ -120,13 +123,20 @@ class KmpAgentRuntime(
             try {
                 val (activeSession, isNewSession) = openSession(request)
                 val binding = TurnExecutionBinding(
-                    toolProviders = listOf(ShopToolProvider(request.tools)),
+                    toolProviders = listOf(ShopToolProvider(request.tools, recorder = recorder)),
                     providerTrustLevels = mapOf(ShopToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY),
                     approvalPolicy = ApprovalPolicy.ASK,
                 )
                 val input = buildTurnInput(request.history, isNewSession)
                 if (input == null) {
-                    sink.emit(TurnUpdate.Failed("پیام کاربر خالی است؛ چیزی برای ارسال به موتور عامل وجود ندارد."))
+                    // The message was not empty, but nothing in it could be sent: e.g. a GIF, which
+                    // the runtime's image part does not carry. Say so instead of blaming an empty message.
+                    val trigger = request.history.lastOrNull { it.role == Role.User }
+                    val attachmentError = AttachmentInputRules.unmappableAttachmentMessage(
+                        mimeTypes = trigger?.attachments?.map { it.mimeType }.orEmpty(),
+                        hasText = trigger?.content?.isNotBlank() == true,
+                    )
+                    sink.emit(TurnUpdate.Failed(attachmentError ?: "پیام کاربر خالی است؛ چیزی برای ارسال به موتور عامل وجود ندارد."))
                     return
                 }
                 val textChars = input.parts.filterIsInstance<InputPart.Text>().sumOf { it.text.length }
@@ -223,7 +233,7 @@ class KmpAgentRuntime(
                         baseUrl = baseUrl,
                         stream = true,
                     ),
-                    toolProviders = listOf(ShopToolProvider(tools)),
+                    toolProviders = listOf(ShopToolProvider(tools, recorder = recorder)),
                 ),
             )
             store = createdStore
@@ -342,7 +352,10 @@ class KmpAgentRuntime(
                             TurnUpdate.ToolFinished(
                                 name = item.tool,
                                 summary = output.take(SUMMARY_CHARS),
-                                ok = item.status == ItemStatus.COMPLETED,
+                                // The pinned runtime exposes no success flag on ToolCall: the helper
+                                // falls back to the status and the runtime's own error envelope, so
+                                // a failed tool never renders as a green card.
+                                ok = toolResultSucceeded(success = null, status = item.status, output = output),
                                 result = output,
                             ),
                         )
@@ -414,6 +427,7 @@ class KmpAgentRuntime(
             val message = "تأیید اجرای ابزار «${approval.tool}» لازم است اما رابط تأیید در دسترس نیست؛ اجرا رد شد."
             logger?.w("KmpRuntime", "approval without gate tool=${approval.tool}")
             runCatching { approval.deny("رابط تأیید کاربر در دسترس نیست.") }
+            recordDenied(approval, tools)
             sink.emit(TurnUpdate.Failed(message))
             return
         }
@@ -437,9 +451,27 @@ class KmpAgentRuntime(
             ApprovalDecision.ApproveForSession -> approval.approve(SessionApprovalScope.SESSION)
             ApprovalDecision.Deny -> approval.deny("کاربر اجرای این ابزار را رد کرد.")
         }
+        if (decision == ApprovalDecision.Deny) recordDenied(approval, tools)
         logger?.i("KmpRuntime", "approval $decision tool=${approval.tool} response=$response")
         if (response != RespondResult.ACCEPTED) {
             sink.emit(TurnUpdate.Failed("پاسخ به درخواست تأیید ابزار «${approval.tool}» ثبت نشد ($response)."))
+        }
+    }
+
+    /**
+     * Audits a call the runtime refused before dispatch. The provider never runs it, so this is
+     * the only place the denial can be recorded; the approval label says the user denied it.
+     */
+    private suspend fun recordDenied(approval: SessionItem.Approval, tools: List<AgentTool>) {
+        val recorder = recorder ?: return
+        runCatching {
+            recorder.record(
+                toolName = approval.tool,
+                risk = tools.firstOrNull { it.name == approval.tool }?.risk,
+                approval = AuditRecorder.APPROVAL_DENIED,
+                argsSummary = summarizeArguments(approval.arguments),
+                status = "denied",
+            )
         }
     }
 
@@ -466,17 +498,11 @@ class KmpAgentRuntime(
         private const val SUMMARY_CHARS = 200
         private const val ARG_CHARS = 80
 
-        /** Image mimes the runtime's [InputPart.Image] can carry (PNG, JPEG and WebP). */
-        private val IMAGE_INPUT_MIMES = setOf("image/png", "image/jpeg", "image/webp")
+        /** Image mimes the runtime's [InputPart.Image] can carry; shared with the error message. */
+        private val IMAGE_INPUT_MIMES = AttachmentInputRules.acceptedImageMimes
 
-        /** Plain-text document mimes that are sent as text parts. */
-        private val TEXT_INPUT_MIMES = setOf(
-            "text/plain",
-            "application/json",
-            "text/markdown",
-            "text/csv",
-            "application/xml",
-        )
+        /** Plain-text document mimes that are sent as text parts; shared with the error message. */
+        private val TEXT_INPUT_MIMES = AttachmentInputRules.acceptedTextMimes
 
         /** Per-file cap for text attachments sent to the runtime. */
         private const val MAX_INPUT_TEXT_CHARS = 20_000

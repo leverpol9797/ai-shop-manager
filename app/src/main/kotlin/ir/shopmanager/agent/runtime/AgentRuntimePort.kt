@@ -57,6 +57,15 @@ sealed interface TurnUpdate {
      */
     data class MessageProduced(val message: ChatMessage) : TurnUpdate
     data class Failed(val messageFa: String) : TurnUpdate
+
+    /**
+     * The turn finished; [finalText] is the authoritative final assistant reply.
+     *
+     * It matters because [TextDelta] streaming is best effort: the KMP adapter only keeps deltas
+     * whose item id ends in `.msg`, so a runtime id change would silently drop the text from the
+     * UI. A consumer must treat a blank live buffer plus a non-blank [finalText] as the reply
+     * (see [TurnCompletionRules.missingFinalText]); a non-blank buffer already shows it.
+     */
     data class Completed(val finalText: String) : TurnUpdate
 }
 

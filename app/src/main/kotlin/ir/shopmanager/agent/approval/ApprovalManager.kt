@@ -26,7 +26,14 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
     private val mutex = Mutex()
     private val queue = ArrayDeque<PendingApproval>()
     private val waiters = LinkedHashMap<String, CompletableDeferred<ApprovalDecision>>()
-    private val sessionGrants = mutableSetOf<String>()
+
+    /**
+     * "Always" grants of the current conversation, keyed by argument hash. The set is replaced
+     * as a whole on a conversation switch, so a reader never sees a half-cleared set and
+     * [clearSessionGrants] needs no lock.
+     */
+    @Volatile
+    private var sessionGrants: Set<String> = emptySet()
 
     private val _current = MutableStateFlow<PendingApproval?>(null)
     val current: StateFlow<PendingApproval?> = _current.asStateFlow()
@@ -55,7 +62,7 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
     suspend fun resolve(decision: ApprovalDecision) {
         mutex.withLock {
             val current = _current.value ?: return
-            if (decision == ApprovalDecision.ApproveForSession) sessionGrants.add(current.argsHash)
+            if (decision == ApprovalDecision.ApproveForSession) sessionGrants = sessionGrants + current.argsHash
             _history.value = (_history.value + ApprovalRecord(current, decision, System.currentTimeMillis())).takeLast(50)
             // Clear before pumping: pump() returns early while a request is still shown.
             _current.value = null
@@ -75,8 +82,13 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
         }
     }
 
+    /**
+     * Drops every remembered grant, e.g. when the user starts, opens or deletes a conversation.
+     * Grants are scoped to one conversation: an approval given in one chat must never
+     * auto-approve the same tool and arguments in another.
+     */
     fun clearSessionGrants() {
-        sessionGrants.clear()
+        sessionGrants = emptySet()
     }
 
     /** Must be called while [mutex] is held. */

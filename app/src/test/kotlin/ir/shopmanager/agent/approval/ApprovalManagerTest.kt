@@ -126,4 +126,25 @@ class ApprovalManagerTest {
         runCurrent()
         assertEquals(ApprovalDecision.Deny, again.await())
     }
+
+    @Test
+    fun `a grant of the previous conversation does not auto approve after clearing`() = runTest {
+        val manager = ApprovalManager()
+        // "Approve for session" in conversation A.
+        val granted = async { manager.request(request(hash = "h1")) }
+        runCurrent()
+        manager.resolve(ApprovalDecision.ApproveForSession)
+        runCurrent()
+        granted.await()
+
+        // The user switches to conversation B: the grant is dropped, so the same tool and
+        // arguments ask again instead of being approved silently.
+        manager.clearSessionGrants()
+        val second = async { manager.request(request(hash = "h1")) }
+        runCurrent()
+        assertEquals("h1", manager.current.value?.argsHash)
+        manager.resolve(ApprovalDecision.Deny)
+        runCurrent()
+        assertEquals(ApprovalDecision.Deny, second.await())
+    }
 }

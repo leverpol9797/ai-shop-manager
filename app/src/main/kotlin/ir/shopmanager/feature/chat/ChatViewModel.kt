@@ -10,7 +10,9 @@ import ir.shopmanager.agent.AgentLoop
 import ir.shopmanager.agent.AgentTool
 import ir.shopmanager.agent.ApprovalDecision
 import ir.shopmanager.agent.ApprovalGate
+import ir.shopmanager.agent.AuditRecorder
 import ir.shopmanager.agent.ChatMessage
+import ir.shopmanager.agent.DaoAuditRecorder
 import ir.shopmanager.agent.MessageAttachment
 import ir.shopmanager.agent.OpenAiCompatibleClient
 import ir.shopmanager.agent.PendingApproval
@@ -26,6 +28,7 @@ import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.runtime.KmpAgentRuntime
 import ir.shopmanager.agent.runtime.LocalHarnessRuntime
+import ir.shopmanager.agent.runtime.TurnCompletionRules
 import ir.shopmanager.agent.runtime.TurnRequest
 import ir.shopmanager.agent.runtime.TurnSink
 import ir.shopmanager.agent.runtime.TurnUpdate
@@ -41,11 +44,14 @@ import ir.shopmanager.core.common.Outcome
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -62,6 +68,18 @@ private const val STORED_ROLE_USER = "user"
 
 /** Names of the self-inspection tools added on top of the base tool set. */
 private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities")
+
+/** Construction inputs of the cached KMP runtime; a change of any of them needs a new one. */
+private data class RuntimeKey(
+    val sessionId: String,
+    val baseUrl: String,
+    val model: String,
+    val apiKey: String,
+) {
+    /** Never prints the key: this object may end up in a log line. */
+    override fun toString(): String =
+        "RuntimeKey(sessionId=$sessionId, baseUrl=$baseUrl, model=$model, apiKey=***)"
+}
 
 /** Lifecycle of one tool call shown as a card in the transcript. */
 enum class ToolStatus { Running, Ok, Error }
@@ -135,6 +153,9 @@ class ChatViewModel(
     fun onSettingsChanged(newSettings: ShopSettings) {
         val previous = settings
         settings = newSettings
+        // A runtime of the other engine would sit idle holding its store handle; the next KMP
+        // turn creates a fresh one. A running turn owns its runtime until it finishes.
+        if (newSettings.runtimeEngine != previous.runtimeEngine && !_ui.value.running) releaseRuntimeAsync()
         if (newSettings.providerBaseUrl != lastModelsBaseUrl) fetchModels()
         // Profile/terminal changes alter the offered tool set; keeping the badge stale until the
         // next send would make it disagree with what the agent actually has.
@@ -163,6 +184,23 @@ class ChatViewModel(
     private var lastUserPending: List<AttachmentRef> = emptyList()
     /** Queues approval requests, remembers session grants and mirrors the shown one into [_ui]. */
     private val approvals = ApprovalManager(container.logger)
+
+    /** Serializes creation and shutdown of [kmpRuntime]. */
+    private val runtimeMutex = Mutex()
+
+    /**
+     * One KMP runtime for the current conversation, kept across turns so its durable `.flog`
+     * session owns the history instead of re-flattening the whole app history every turn.
+     * Null until the first KMP turn or after a close. Written under [runtimeMutex]; volatile so
+     * [cancel] can read it without taking the lock.
+     */
+    @Volatile
+    private var kmpRuntime: KmpAgentRuntime? = null
+
+    /** Construction inputs of [kmpRuntime]; a mismatch recreates it on the next turn. */
+    @Volatile
+    private var kmpRuntimeKey: RuntimeKey? = null
+
     private var runJob: Job? = null
     private var countsJob: Job? = null
     private val history = mutableListOf<ChatMessage>()
@@ -294,6 +332,9 @@ class ChatViewModel(
 
     fun newSession() {
         cancel()
+        // A new conversation starts from scratch: grants of the previous one must not leak in.
+        approvals.clearSessionGrants()
+        releaseRuntimeAsync()
         history.clear()
         lastUserText = null
         lastUserPending = emptyList()
@@ -312,6 +353,9 @@ class ChatViewModel(
 
     fun openSession(session: AgentSessionEntity) {
         if (_ui.value.running) return
+        // Switching conversations drops the previous one's "always" grants.
+        approvals.clearSessionGrants()
+        releaseRuntimeAsync()
         _pendingAttachments.value = emptyList()
         lastUserPending = emptyList()
         viewModelScope.launch {
@@ -369,6 +413,9 @@ class ChatViewModel(
     }
 
     fun deleteSession(session: AgentSessionEntity) {
+        // Deleting a conversation ends its approval scope too (newSession does it again when
+        // the deleted one is the open one).
+        approvals.clearSessionGrants()
         viewModelScope.launch {
             container.sessionStore.deleteSession(session.id)
             _ui.value = _ui.value.copy(sessionCounts = _ui.value.sessionCounts - session.id)
@@ -488,10 +535,13 @@ class ChatViewModel(
             lastExtraTools = extra
             val tools = buildTools(extra, apiKey)
             _ui.value = _ui.value.copy(activeToolCount = tools.size)
+            // One recorder for both engines: every executed tool call lands in the audit table
+            // exactly once, whether the local harness or the KMP runtime dispatched it.
+            val auditRecorder: AuditRecorder = DaoAuditRecorder(container.database.auditDao())
             val executor = ToolExecutor(
                 tools = tools.associateBy { it.name },
                 gate = this@ChatViewModel,
-                audit = container.database.auditDao(),
+                recorder = auditRecorder,
                 logger = container.logger,
             )
             // Engine choice: the KMP Agent Runtime is the designated core; the local harness stays
@@ -517,7 +567,18 @@ class ChatViewModel(
                         // are the model context of this session; persistFullHistory saves them.
                         history.add(update.message)
                     }
-                    is TurnUpdate.Completed -> Unit
+                    is TurnUpdate.Completed -> {
+                        // The adapter streams text only for item ids it recognises; if the
+                        // runtime changed them, the buffer is blank and the final text would
+                        // vanish. Show it once (never on top of already streamed text).
+                        val missing = TurnCompletionRules.missingFinalText(_ui.value.streaming, update.finalText)
+                        if (missing != null) {
+                            _ui.value = _ui.value.copy(
+                                items = _ui.value.items + ChatItem.Assistant(missing),
+                                streaming = "",
+                            )
+                        }
+                    }
                 }
             }
             val request = TurnRequest(
@@ -535,18 +596,20 @@ class ChatViewModel(
                     logger = container.logger,
                 ).runTurn(request, sink)
             } else {
-                val runtime = KmpAgentRuntime(
-                    storeDir = java.io.File(appContext.noBackupFilesDir, "agent-runtime"),
-                    apiKeyProvider = { apiKey },
-                    baseUrl = settings.providerBaseUrl,
-                    model = _selectedModel.value,
-                    logger = container.logger,
-                )
+                // One runtime per conversation (not per turn): its durable session keeps the
+                // history, so later turns send only the new message instead of the whole
+                // transcript. A different session, base URL, model or key replaces it.
+                val runtime = runtimeFor(RuntimeKey(sessionId, settings.providerBaseUrl, _selectedModel.value, apiKey), auditRecorder)
                 runtime.approvalGate = this@ChatViewModel
                 try {
                     runtime.runTurn(request, sink)
-                } finally {
-                    runCatching { runtime.close() }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // A cancelled turn must still shut its runtime down: the runtime executes the
+                    // turn decoupled from this collector, and shutdown()'s Mutex would throw in
+                    // the already cancelled context, leaking it. [cancel] closes it too; the
+                    // second close is a no-op.
+                    releaseRuntime()
+                    throw e
                 }
             }
             val finalText = _ui.value.streaming
@@ -572,17 +635,89 @@ class ChatViewModel(
         }
     }
 
+    /**
+     * Returns the cached KMP runtime, creating it when none is live or [key] differs from the
+     * one it was built with. The caller's turn keeps it alive for the next turn.
+     */
+    private suspend fun runtimeFor(key: RuntimeKey, recorder: AuditRecorder): KmpAgentRuntime = runtimeMutex.withLock {
+        val existing = kmpRuntime
+        if (existing != null && kmpRuntimeKey == key) return existing
+        kmpRuntime = null
+        kmpRuntimeKey = null
+        withContext(NonCancellable) { runCatching { existing?.close() } }
+        val created = KmpAgentRuntime(
+            storeDir = java.io.File(appContext.noBackupFilesDir, "agent-runtime"),
+            apiKeyProvider = { key.apiKey },
+            baseUrl = key.baseUrl,
+            model = key.model,
+            logger = container.logger,
+            recorder = recorder,
+        )
+        kmpRuntime = created
+        kmpRuntimeKey = key
+        created
+    }
+
+    /**
+     * Closes the cached KMP runtime, if any. Runs under [NonCancellable] because shutdown takes a
+     * Mutex: in a cancelled context that lock throws and the runtime would leak.
+     */
+    private suspend fun releaseRuntime() {
+        withContext(NonCancellable) {
+            runtimeMutex.withLock {
+                val runtime = kmpRuntime
+                kmpRuntime = null
+                kmpRuntimeKey = null
+                runCatching { runtime?.close() }
+            }
+        }
+    }
+
+    /** [releaseRuntime] for non-suspend callers (session switch); the next turn waits for it. */
+    private fun releaseRuntimeAsync() {
+        viewModelScope.launch { releaseRuntime() }
+    }
+
+    /**
+     * Stops the running turn. Both the runtime's interrupt and the job cancellation happen in a
+     * [NonCancellable] block: the runtime executes the turn decoupled from this collector, so it
+     * only stops when its interrupt signal completes, and the shutdown that follows must run
+     * even though the turn's coroutine is already cancelled.
+     */
     fun cancel() {
-        // Deny pending approvals before stopping the turn: the suspended gate call then resumes
-        // with Deny instead of waiting forever. UNDISPATCHED keeps this synchronous in the normal
-        // case (the manager's lock is free), so the stop button still updates the UI immediately.
+        // Read before the launch: by the time the block runs the job may already be cancelled.
+        val activeTurn = runJob?.isActive == true
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            approvals.cancelAll()
-            runJob?.cancel()
+            withContext(NonCancellable) {
+                // Deny pending approvals first: a gate call suspended on an approval resumes
+                // with Deny, so the turn can finish instead of waiting forever.
+                approvals.cancelAll()
+                if (activeTurn) {
+                    // The runtime runs the turn decoupled from this collector; without its
+                    // interrupt the model call would keep running after the job is cancelled.
+                    // cancel() only interrupts (it waits for the turn to finish), so shutdown
+                    // runs afterwards and cannot be blocked behind the interrupt.
+                    kmpRuntime?.cancel()
+                    runJob?.cancel()
+                    releaseRuntime()
+                }
+            }
         }
         // Keep the partial answer visible instead of dropping it when the user stops the run.
         flushStreaming()
         _ui.value = _ui.value.copy(running = false, streaming = "")
+    }
+
+    /**
+     * Closes the conversation-scoped runtime when the ViewModel goes away.
+     *
+     * [viewModelScope] is already cancelled here, so the shutdown runs on the app scope with
+     * [NonCancellable]: `shutdown()` takes a Mutex that would throw in a cancelled context and
+     * leak the runtime's store handle.
+     */
+    override fun onCleared() {
+        container.appScope.launch { releaseRuntime() }
+        super.onCleared()
     }
 
     private fun titleOf(text: String) = text.trim().take(40).ifBlank { "گفتگو" }

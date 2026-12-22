@@ -2,11 +2,9 @@ package ir.shopmanager.agent
 
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.data.local.AuditDao
-import ir.shopmanager.data.local.AuditEntry
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
@@ -36,10 +34,18 @@ interface ApprovalGate {
 class ToolExecutor(
     private val tools: Map<String, AgentTool>,
     private val gate: ApprovalGate,
-    private val audit: AuditDao?,
-    private val actor: String = "agent",
+    private val recorder: AuditRecorder?,
     private val logger: AppLogger? = null,
 ) {
+    /** Keeps the pre-recorder constructor working: the DAO is wrapped into the shared recorder. */
+    constructor(
+        tools: Map<String, AgentTool>,
+        gate: ApprovalGate,
+        audit: AuditDao?,
+        actor: String = "agent",
+        logger: AppLogger? = null,
+    ) : this(tools, gate, audit?.let { DaoAuditRecorder(it, actor) }, logger)
+
     private val approvedForSession = mutableSetOf<String>()
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
@@ -51,7 +57,7 @@ class ToolExecutor(
         }
         val args = runCatching { json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrElse { JsonObject(emptyMap()) }
         val argsHash = hash(call.name + args.toString())
-        val summary = summarize(args)
+        val summary = summarizeToolArgs(args)
 
         val policy = policyFor(tool.risk)
         var approvalLabel = "auto"
@@ -67,7 +73,7 @@ class ToolExecutor(
                     }
                     ApprovalDecision.Deny -> {
                         logger?.i("Tool", "denied ${tool.name}")
-                        record(tool, args, "denied", summary)
+                        record(tool, "denied", summary, AuditRecorder.APPROVAL_DENIED)
                         return ToolResult("کاربر اجرای این ابزار را رد کرد.", true)
                     }
                 }
@@ -82,7 +88,7 @@ class ToolExecutor(
                 logger?.e("Tool", "failed ${tool.name}", it)
                 ToolResult("اجرای ابزار با خطا متوقف شد: ${it.message ?: "خطای ناشناخته"}", true)
             }
-        record(tool, args, if (result.isError) "error" else "ok", summary, approvalLabel)
+        record(tool, if (result.isError) "error" else "ok", summary, approvalLabel)
         return result
     }
 
@@ -91,26 +97,19 @@ class ToolExecutor(
         RiskLevel.Medium, RiskLevel.High, RiskLevel.Critical -> Policy.Ask
     }
 
-    private suspend fun record(tool: AgentTool, args: JsonObject, status: String, summary: String, approval: String = "auto") {
-        val dao = audit ?: return
+    private suspend fun record(tool: AgentTool, status: String, summary: String, approval: String = "auto") {
+        val recorder = recorder ?: return
+        // An audit failure must never fail the tool call it describes.
         runCatching {
-            dao.insert(
-                AuditEntry(
-                    timestamp = System.currentTimeMillis(),
-                    actor = actor,
-                    action = "tool.execute",
-                    toolName = tool.name,
-                    riskLevel = tool.risk.name,
-                    approval = approval,
-                    argsSummary = summary,
-                    resultStatus = status,
-                ),
+            recorder.record(
+                toolName = tool.name,
+                risk = tool.risk,
+                approval = approval,
+                argsSummary = summary,
+                status = status,
             )
         }
     }
-
-    private fun summarize(args: JsonObject): String =
-        args.entries.joinToString(", ") { (k, v) -> "$k=${v.toString().take(80)}" }.ifBlank { "بدون پارامتر" }
 
     private fun hash(text: String): String =
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
