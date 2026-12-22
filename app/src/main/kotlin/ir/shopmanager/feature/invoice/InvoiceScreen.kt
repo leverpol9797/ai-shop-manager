@@ -1,8 +1,10 @@
 package ir.shopmanager.feature.invoice
 
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -136,6 +139,11 @@ fun InvoiceScreen(
                     pdfMessage = ui.pdfMessage,
                     onSavePdf = { exportPdf(false) },
                     onShare = { exportPdf(true) },
+                    onCopyText = {
+                        ui.order?.let { order ->
+                            copyInvoiceText(context, InvoiceText.format(order, ui.storeName, currency))
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 )
 
@@ -159,6 +167,7 @@ private fun InvoiceContent(
     pdfMessage: String?,
     onSavePdf: () -> Unit,
     onShare: () -> Unit,
+    onCopyText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val orderCurrency = order.currency.ifBlank { currency.ifBlank { "IRT" } }
@@ -239,6 +248,12 @@ private fun InvoiceContent(
             }
         }
 
+        OutlinedButton(onClick = onCopyText, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Filled.ContentCopy, contentDescription = null)
+            Spacer(Modifier.width(6.dp))
+            Text("کپی متن فاکتور")
+        }
+
         pdfMessage?.takeIf { it.isNotBlank() }?.let { message ->
             Text(
                 message,
@@ -263,6 +278,16 @@ private fun InvoiceLineRow(line: OrderLine, currency: String) {
         )
         Text(formatMoney(line.total, currency), style = MaterialTheme.typography.bodyMedium)
     }
+}
+
+/**
+ * Copies the plain-text invoice to the clipboard and confirms with a toast.
+ * The text is built by [InvoiceText] so the same content is unit-tested.
+ */
+private fun copyInvoiceText(context: Context, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText("invoice", text))
+    Toast.makeText(context, "متن فاکتور کپی شد", Toast.LENGTH_SHORT).show()
 }
 
 /**

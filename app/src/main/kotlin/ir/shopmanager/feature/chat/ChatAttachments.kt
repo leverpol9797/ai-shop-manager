@@ -48,8 +48,33 @@ import ir.shopmanager.data.local.AttachmentRef
 /** Longest side of an image thumbnail shown inside a bubble. */
 private const val THUMBNAIL_MAX_DP = 160
 
+/**
+ * Hint shown above the composer while an image is queued. Model metadata does not say whether
+ * the selected model accepts images, so this only warns; it never claims a capability.
+ */
+internal const val IMAGE_VISION_HINT_FA =
+    "عکس فقط به مدل‌های دارای قابلیت بینایی ارسال می‌شود؛ اگر مدل تصویر را نبیند، نام مدل را بررسی کنید."
+
+/** True when at least one queued attachment is an image, so [IMAGE_VISION_HINT_FA] applies. */
+internal fun hasImageAttachment(items: List<AttachmentRef>): Boolean = items.any { it.isImageAttachment() }
+
 /** True when the attachment is an image and travels as binary content instead of text. */
 internal fun AttachmentRef.isImageAttachment(): Boolean = kind == AttachmentRef.Kind.Image
+
+/**
+ * Unobtrusive one-line hint above the composer while an image is queued: images only reach
+ * vision-capable models, and the model list does not reliably say which ones are.
+ */
+@Composable
+fun ImageVisionHint(items: List<AttachmentRef>, modifier: Modifier = Modifier) {
+    if (!hasImageAttachment(items)) return
+    Text(
+        text = IMAGE_VISION_HINT_FA,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp),
+    )
+}
 
 /**
  * True when the attachment is readable as text. Anything that is neither text nor an image is

@@ -26,6 +26,11 @@ data class AppEnvironment(
      * API keys live in the Keystore and must never be added to this snapshot.
      */
     val providerBaseUrl: String = "",
+    /**
+     * Model name selected in settings (for example `gpt-4o`). Only the name belongs here:
+     * the API key lives in the Keystore and must never be added to this snapshot.
+     */
+    val modelName: String = "",
 )
 
 /** One tool family the agent can recognize from tool-name prefixes. */
@@ -110,6 +115,18 @@ internal fun providerEndpointFa(baseUrl: String): String {
     return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
 }
 
+/**
+ * The selected model name as shown in the report.
+ *
+ * An empty value means the caller did not supply it, not that no model is configured, so it is
+ * reported as unknown. Only the name is formatted here; the API key is not part of the snapshot
+ * and must never be printed by the self-report.
+ */
+internal fun modelNameFa(name: String): String {
+    val trimmed = name.trim()
+    return trimmed.ifEmpty { "«نامشخص»" }
+}
+
 /** Compact Persian report of the environment: version, device, capabilities and tool count. */
 fun describeFa(env: AppEnvironment): String {
     val families = ToolFamily.entries.filter { it in availableFamilies(env.toolNames) }
@@ -120,6 +137,7 @@ fun describeFa(env: AppEnvironment): String {
         appendLine("- دستگاه: ${env.deviceModel} · اندروید ${env.androidVersion.toPersianDigits()}")
         appendLine("- زبان/منطقه: ${env.locale}")
         appendLine("- موتور اجرا: ${runtimeEngineLabelFa(env.runtimeEngine)} · سرویس مدل: ${providerEndpointFa(env.providerBaseUrl)}")
+        appendLine("- مدل: ${modelNameFa(env.modelName)}")
         appendLine("- فروشگاه: ${statusFa(env.storeConfigured, "تنظیم‌شده", "تنظیم نشده")} · ارائه‌دهندهٔ مدل: ${statusFa(env.providerConfigured, "تنظیم‌شده", "تنظیم نشده")}")
         appendLine("- سرورهای MCP: ${env.mcpServerCount.toPersianDigits()} · ترمینال: ${statusFa(env.terminalEnabled, "فعال", "غیرفعال")}")
         appendLine("- قابلیت‌ها: $capabilities")

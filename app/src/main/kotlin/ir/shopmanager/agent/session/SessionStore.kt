@@ -105,6 +105,21 @@ class SessionStore(
         )
     }
 
+    /**
+     * Renames a stored session, keeping its activity timestamp.
+     *
+     * Unlike [touchSession] this must not bump `updatedAt`: the drawer is ordered by activity,
+     * and a rename is not activity. A blank title, an unknown session or an unchanged title is
+     * a no-op.
+     */
+    suspend fun renameSession(sessionId: String, title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        val existing = agentDao.sessions().first().firstOrNull { it.id == sessionId } ?: return
+        if (trimmed == existing.title) return
+        agentDao.upsertSession(existing.copy(title = trimmed))
+    }
+
     /** Deletes the messages first, then the header, so a crash cannot leave orphaned rows behind. */
     suspend fun deleteSession(sessionId: String) {
         agentDao.deleteMessages(sessionId)

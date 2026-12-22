@@ -32,6 +32,7 @@ class SelfToolsTest {
         ),
         runtimeEngine = "kmp",
         providerBaseUrl = "https://api.openai.com/v1",
+        modelName = "gpt-4o",
     )
 
     private fun tools(environment: AppEnvironment = env): Map<String, AgentTool> =
@@ -77,6 +78,28 @@ class SelfToolsTest {
         assertEquals("http://127.0.0.1:8080/v1", providerEndpointFa("http://127.0.0.1:8080/v1"))
         // Empty means "not supplied by the caller", not "the user configured nothing".
         assertEquals("نامشخص", providerEndpointFa("   "))
+    }
+
+    @Test
+    fun `describeFa reports the selected model name`() {
+        val report = describeFa(env)
+
+        assertTrue(report.contains("- مدل: gpt-4o"))
+    }
+
+    @Test
+    fun `describeFa marks an empty model name unknown and trims a padded one`() {
+        assertTrue(describeFa(env.copy(modelName = "")).contains("- مدل: «نامشخص»"))
+        assertTrue(describeFa(env.copy(modelName = "   ")).contains("- مدل: «نامشخص»"))
+        assertTrue(describeFa(env.copy(modelName = " gpt-4o ")).contains("- مدل: gpt-4o"))
+    }
+
+    @Test
+    fun `model name formatting never invents a key and keeps the exact name`() {
+        assertEquals("gpt-4o", modelNameFa("gpt-4o"))
+        assertEquals("«نامشخص»", modelNameFa(""))
+        // A name with a slash (a gateway route) is shown as-is, not mangled.
+        assertEquals("openai/gpt-4o-mini", modelNameFa("openai/gpt-4o-mini"))
     }
 
     @Test

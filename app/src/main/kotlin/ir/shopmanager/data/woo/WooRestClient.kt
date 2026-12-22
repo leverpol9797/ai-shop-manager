@@ -3,6 +3,7 @@ package ir.shopmanager.data.woo
 import ir.shopmanager.core.common.AppError
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.Outcome
+import ir.shopmanager.core.model.Customer
 import ir.shopmanager.core.model.OrderDetail
 import ir.shopmanager.core.model.OrderLine
 import ir.shopmanager.core.model.OrderSummary
@@ -47,6 +48,15 @@ interface WooStore {
 
     /** Order header and line items for the invoice screen; no customer PII is mapped. */
     suspend fun orderDetail(id: Long): Outcome<OrderDetail>
+
+    /**
+     * One page of customers, optionally narrowed by [search] (name, username or e-mail).
+     * Only contact fields are mapped; billing/shipping addresses are dropped.
+     */
+    suspend fun customers(page: Int = 1, search: String = ""): Outcome<List<Customer>>
+
+    /** One customer by id. */
+    suspend fun customer(id: Long): Outcome<Customer>
 }
 
 /** Credentials live only in memory for the duration of a request; they come from the Keystore. */
@@ -149,6 +159,22 @@ class WooRestClient(
     override suspend fun orderDetail(id: Long): Outcome<OrderDetail> =
         get("/wp-json/wc/v3/orders/$id") { body -> body.jsonObject.toOrderDetail() }
 
+    override suspend fun customers(page: Int, search: String): Outcome<List<Customer>> {
+        val query = buildMap {
+            put("per_page", CUSTOMERS_PAGE_SIZE.toString())
+            put("page", page.coerceAtLeast(1).toString())
+            put("orderby", "id")
+            put("order", "desc")
+            if (search.isNotBlank()) put("search", search.trim())
+        }
+        return get("/wp-json/wc/v3/customers", query) { body ->
+            body.jsonArray.map { it.jsonObject.toCustomer() }
+        }
+    }
+
+    override suspend fun customer(id: Long): Outcome<Customer> =
+        get("/wp-json/wc/v3/customers/$id") { body -> body.jsonObject.toCustomer() }
+
     private suspend fun <T> get(
         path: String,
         query: Map<String, String> = emptyMap(),
@@ -200,6 +226,9 @@ class WooRestClient(
     }
 
     companion object {
+        /** Customers per request; WooCommerce caps per_page at 100. */
+        const val CUSTOMERS_PAGE_SIZE = 50
+
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
@@ -258,3 +287,24 @@ private fun JsonObject.toOrderLine(): OrderLine = OrderLine(
     quantity = this["quantity"]?.jsonPrimitive?.intOrNull ?: 0,
     total = this["total"]?.jsonPrimitive?.contentOrNull ?: "0",
 )
+
+/**
+ * Maps a customer payload to the contact fields only. The billing phone is preferred and the
+ * shipping phone is used when billing is empty; both address objects themselves are dropped.
+ * `orders_count` is absent on some store responses, so it stays null instead of a fake zero.
+ */
+private fun JsonObject.toCustomer(): Customer {
+    val billing = this["billing"]?.let { element -> (element as? JsonObject) }
+    val shipping = this["shipping"]?.let { element -> (element as? JsonObject) }
+    val phone = billing?.get("phone")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        ?: shipping?.get("phone")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    return Customer(
+        id = this["id"]?.jsonPrimitive?.longOrNull ?: 0,
+        firstName = this["first_name"]?.jsonPrimitive?.contentOrNull ?: "",
+        lastName = this["last_name"]?.jsonPrimitive?.contentOrNull ?: "",
+        email = this["email"]?.jsonPrimitive?.contentOrNull ?: "",
+        username = this["username"]?.jsonPrimitive?.contentOrNull ?: "",
+        phone = phone,
+        ordersCount = this["orders_count"]?.jsonPrimitive?.intOrNull,
+    )
+}

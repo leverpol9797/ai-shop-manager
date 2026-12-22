@@ -26,7 +26,7 @@ enum class AgentProfile(val id: String, val labelFa: String) {
     companion object {
         /** Tool families the consumer profile may use: the shop itself plus harmless helpers. */
         val consumerFamilies =
-            setOf("products", "orders", "inventory", "audit", "general", "json", "self", "skill")
+            setOf("products", "orders", "customers", "inventory", "audit", "general", "json", "self", "skill")
 
         fun fromId(id: String?): AgentProfile = entries.firstOrNull { it.id == id } ?: Consumer
     }

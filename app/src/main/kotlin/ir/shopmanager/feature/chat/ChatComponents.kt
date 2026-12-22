@@ -1,19 +1,20 @@
 package ir.shopmanager.feature.chat
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,8 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
@@ -49,8 +52,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -59,8 +63,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import ir.shopmanager.core.common.JalaliDate
 import ir.shopmanager.core.common.toPersianDigits
 import ir.shopmanager.data.local.AgentSessionEntity
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 
 /** Longest input that still fits comfortably in the composer; the counter appears near it. */
@@ -88,15 +95,32 @@ fun ChatItemRow(item: ChatItem, onRetry: () -> Unit) {
     }
 }
 
-/** User/assistant bubble with a small copy action next to it. */
+/**
+ * User/assistant bubble. Long-pressing the bubble copies the raw text; the small «کپی» button
+ * stays for discoverability (the user reported copy as missing).
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageBubble(text: String, fromUser: Boolean, copyable: Boolean) {
-    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var copied by rememberSaveable(text) { mutableStateOf(false) }
     val alignment = if (fromUser) Alignment.End else Alignment.Start
     val bg = if (fromUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
     val fg = if (fromUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+    val copy = {
+        clipboard.setText(AnnotatedString(text))
+        copied = true
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = alignment) {
-        Card(colors = CardDefaults.cardColors(containerColor = bg), shape = RoundedCornerShape(16.dp)) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = bg),
+            shape = RoundedCornerShape(16.dp),
+            modifier = if (copyable) {
+                Modifier.combinedClickable(onClick = {}, onLongClick = copy, onLongClickLabel = "کپی متن")
+            } else {
+                Modifier
+            },
+        ) {
             Column(Modifier.padding(12.dp)) {
                 Text(
                     text = markdown(text, headingSize = MaterialTheme.typography.titleMedium.fontSize),
@@ -107,12 +131,16 @@ fun MessageBubble(text: String, fromUser: Boolean, copyable: Boolean) {
         }
         if (copyable) {
             TextButton(
-                onClick = { copyToClipboard(context, if (fromUser) "پیام من" else "پیام دستیار", text) },
+                onClick = copy,
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp),
             ) {
-                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                Icon(
+                    if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
                 Spacer(Modifier.width(4.dp))
-                Text("کپی", style = MaterialTheme.typography.labelSmall)
+                Text(if (copied) "کپی شد ✓" else "کپی", style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -288,49 +316,66 @@ fun ChatComposer(
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Past sessions with message count and relative time. Deletion asks for confirmation;
- * [pendingDelete] is the row the user tapped, cleared by «انصراف».
+ * Past sessions with title, message count and relative time; the active session is highlighted.
+ * Tapping a row opens it, long-pressing it offers rename, and the delete icon asks for
+ * confirmation first ([pendingDelete] is the row the user tapped, cleared by «انصراف»).
+ * «کپی گفتگو» copies the visible transcript of the active session as plain text.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SessionDrawerDialog(
     sessions: List<SessionSummary>,
+    activeSessionId: String,
+    transcript: List<ChatItem>,
     onOpen: (AgentSessionEntity) -> Unit,
     onDelete: (AgentSessionEntity) -> Unit,
+    onRename: (AgentSessionEntity, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
     var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingRename by rememberSaveable { mutableStateOf<String?>(null) }
+    var copied by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("گفتگوها") },
         text = {
-            if (sessions.isEmpty()) {
-                Text("هنوز گفتگویی ذخیره نشده.")
-            } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    items(sessions, key = { it.session.id }) { row ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(
-                                Modifier
-                                    .weight(1f)
-                                    .padding(vertical = 6.dp),
-                            ) {
-                                TextButton(onClick = { onOpen(row.session) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
-                                    Text(row.session.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
-                                }
-                                Text(
-                                    listOfNotNull(
-                                        row.messageCount?.let { "${it.toPersianCount()} پیام" },
-                                        relativeTimeFa(row.session.updatedAt),
-                                    ).joinToString(" · "),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(onClick = { pendingDelete = row.session.id }) {
-                                Icon(Icons.Filled.Delete, contentDescription = "حذف")
-                            }
+            Column {
+                if (sessions.isEmpty()) {
+                    Text("هنوز گفتگویی ندارید.")
+                } else {
+                    // Bounded height: the actions row below must stay reachable with many sessions.
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(sessions, key = { it.session.id }) { row ->
+                            SessionRow(
+                                row = row,
+                                active = row.session.id == activeSessionId,
+                                onOpen = { onOpen(row.session) },
+                                onDelete = { pendingDelete = row.session.id },
+                                onRename = { pendingRename = row.session.id },
+                            )
+                            HorizontalDivider()
                         }
-                        HorizontalDivider()
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(transcriptToText(transcript)))
+                            copied = true
+                        },
+                        enabled = transcript.isNotEmpty(),
+                    ) {
+                        Icon(
+                            if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (copied) "کپی شد ✓" else "کپی گفتگو")
                     }
                 }
             }
@@ -353,19 +398,131 @@ fun SessionDrawerDialog(
             dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("انصراف") } },
         )
     }
+
+    val toRename = sessions.firstOrNull { it.session.id == pendingRename }
+    if (toRename != null) {
+        var name by rememberSaveable(toRename.session.id) { mutableStateOf(toRename.session.title) }
+        AlertDialog(
+            onDismissRequest = { pendingRename = null },
+            title = { Text("تغییر نام گفتگو") },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("نام") },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRename = null
+                        onRename(toRename.session, name)
+                    },
+                    enabled = name.isNotBlank(),
+                ) { Text("ذخیره") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRename = null }) { Text("انصراف") } },
+        )
+    }
+}
+
+/** One session row: title (opens), relative time and count, active marker, rename/delete. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SessionRow(
+    row: SessionSummary,
+    active: Boolean,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+    onRename: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (active) colors.primaryContainer else Color.Transparent)
+            .combinedClickable(
+                onClick = onOpen,
+                onLongClick = onRename,
+                onLongClickLabel = "تغییر نام",
+            )
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                row.session.title,
+                maxLines = 1,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (active) FontWeight.Bold else null,
+                color = if (active) colors.onPrimaryContainer else colors.onSurface,
+            )
+            Text(
+                listOfNotNull(
+                    relativeTimeFa(row.session.updatedAt),
+                    row.messageCount?.let { "${it.toPersianCount()} پیام" },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+            )
+        }
+        if (active) {
+            Text(
+                "فعال",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.primary,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        IconButton(onClick = onRename) {
+            Icon(Icons.Filled.Edit, contentDescription = "تغییر نام", modifier = Modifier.size(18.dp))
+        }
+        IconButton(onClick = onDelete) {
+            Icon(Icons.Filled.Delete, contentDescription = "حذف", modifier = Modifier.size(18.dp))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-private fun copyToClipboard(context: Context, label: String, text: String) {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-}
+/**
+ * Plain-text transcript of the visible conversation for «کپی گفتگو».
+ *
+ * Only what the user can read in the chat is copied: user and assistant text, tool cards as
+ * one summary line (never their raw arguments, which can carry secrets), errors and notices.
+ * Attachments are reduced to a file-name line; empty entries are skipped.
+ */
+fun transcriptToText(items: List<ChatItem>): String = items.mapNotNull { item ->
+    when (item) {
+        is ChatItem.User -> {
+            val files = item.attachments.map { "پیوست: ${it.fileName}" }
+            (listOf("کاربر: ${item.text}") + files).joinToString("\n").takeIf { item.text.isNotBlank() || files.isNotEmpty() }
+        }
+        is ChatItem.Assistant -> "دستیار: ${item.text}".takeIf { item.text.isNotBlank() }
+        is ChatItem.ToolCall -> "ابزار ${item.name}: " +
+            when (item.status) {
+                ToolStatus.Running -> "در حال اجرا"
+                ToolStatus.Ok -> "موفق"
+                ToolStatus.Error -> "خطا"
+            }
+        is ChatItem.Error -> "خطا: ${item.text}"
+        is ChatItem.Info -> item.text.takeIf { it.isNotBlank() }
+    }
+}.joinToString("\n\n")
 
-/** «همین الان»، «۵ دقیقه پیش»، «۲ ساعت پیش»، «۳ روز پیش» or a short date for older entries. */
-fun relativeTimeFa(timestamp: Long, now: Long = System.currentTimeMillis()): String {
+/**
+ * «همین الان»، «۵ دقیقه پیش»، «۲ ساعت پیش»، «۳ روز پیش» or a short Jalali date for older entries.
+ * [now] and [zone] are parameters so the formatting stays pure and unit-testable.
+ */
+fun relativeTimeFa(
+    timestamp: Long,
+    now: Long = System.currentTimeMillis(),
+    zone: TimeZone = TimeZone.currentSystemDefault(),
+): String {
     val diff = (now - timestamp).coerceAtLeast(0)
     val minutes = diff / 60_000
     val hours = diff / 3_600_000
@@ -376,14 +533,13 @@ fun relativeTimeFa(timestamp: Long, now: Long = System.currentTimeMillis()): Str
         hours < 24 -> "${hours.toInt().toPersianCount()} ساعت پیش"
         days < 30 -> "${days.toInt().toPersianCount()} روز پیش"
         else -> {
-            val date = kotlinx.datetime.Instant.fromEpochMilliseconds(timestamp)
-                .toLocalDateTime(kotlinx.datetime.TimeZone.currentSystemDefault()).date
-            val jalali = ir.shopmanager.core.common.JalaliDate.fromGregorian(date.year, date.monthNumber, date.dayOfMonth)
-            "${jalali.year.toPersianDigits()}/${jalali.month.toPersianDigits()}/${jalali.day.toPersianDigits()}"
+            val date = Instant.fromEpochMilliseconds(timestamp).toLocalDateTime(zone).date
+            val jalali = JalaliDate.fromGregorian(date.year, date.monthNumber, date.dayOfMonth)
+            // No thousands separator inside a date: toPersianDigits() would render 1403 as «۱,۴۰۳».
+            listOf(jalali.year, jalali.month, jalali.day).joinToString("/") { it.toPersianCount() }
         }
     }
 }
-
 /** Small, safe Markdown subset: ```code```, **bold**, `inline`, headings and bullets. No HTML. */
 fun markdown(text: String, headingSize: androidx.compose.ui.unit.TextUnit): AnnotatedString = buildAnnotatedString {
     val lines = text.split('\n')

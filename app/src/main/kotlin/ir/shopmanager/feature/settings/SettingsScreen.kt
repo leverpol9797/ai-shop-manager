@@ -197,18 +197,6 @@ fun SettingsScreen(
         }
 
         item {
-            Text("موتور اجرای دستیار", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("kmp" to "KMP Agent Runtime", "local" to "Harness محلی").forEach { (code, label) ->
-                    FilterChip(
-                        selected = ui.runtimeEngine == code,
-                        onClick = { vm.update { copy(runtimeEngine = code) } },
-                        label = { Text(label) },
-                    )
-                }
-            }
-        }
-        item {
             Text("نقش دستیار", style = MaterialTheme.typography.labelLarge)
             Text(
                 "مصرف‌کننده فقط ابزارهای فروشگاه را دارد؛ توسعه‌دهنده به ترمینال، فایل، Patch و همه ابزارها دسترسی دارد (عملیات حساس همچنان تأیید می‌خواهد).",

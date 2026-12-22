@@ -66,6 +66,30 @@ data class SalesReport(
     val currency: String,
 )
 
+/**
+ * A customer row from the WooCommerce customers endpoint.
+ *
+ * Only the contact fields the REST response actually carries are modelled; the billing and
+ * shipping address objects are deliberately dropped, so no street address, city or postcode
+ * is kept. [phone] is the billing phone (or the shipping one when billing is empty) and
+ * [ordersCount] is null when the store does not report it.
+ */
+data class Customer(
+    val id: Long,
+    val firstName: String,
+    val lastName: String,
+    val email: String,
+    val username: String,
+    val phone: String?,
+    val ordersCount: Int?,
+) {
+    /** First+last name, falling back to username and then e-mail, for list rows and tool output. */
+    val displayName: String
+        get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+            .ifBlank { username }
+            .ifBlank { email }
+}
+
 /** Snapshot of what the connection test returned. */
 data class StoreInfo(
     val name: String,

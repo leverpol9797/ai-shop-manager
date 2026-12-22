@@ -14,12 +14,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +44,11 @@ import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.ui.LoadingState
 import ir.shopmanager.ui.MessageState
 
+/**
+ * Product search with a debounced query field, loading/empty/error states and
+ * pull-to-refresh over the last results. Tapping a row opens the detail sheet.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
     val vm: ProductsViewModel = viewModel(key = "products-${settings.storeUrl}") {
@@ -52,48 +62,70 @@ fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
             OutlinedTextField(
                 value = ui.query,
                 onValueChange = vm::onQueryChange,
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 singleLine = true,
                 label = { Text("جستجوی محصول (نام یا SKU)") },
+                placeholder = { Text("جستجوی محصول…") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (ui.query.isNotEmpty()) {
+                        IconButton(onClick = { vm.onQueryChange("") }) {
+                            Icon(Icons.Filled.Clear, contentDescription = "پاک کردن جستجو")
+                        }
+                    }
+                },
             )
+            if (ui.query.isNotBlank() && ProductSearch.normalize(ui.query).length < ProductSearch.MIN_QUERY_LENGTH) {
+                Text(
+                    "حداقل ${ProductSearch.MIN_QUERY_LENGTH} حرف برای جستجو لازم است.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
             when {
                 ui.loading -> LoadingState()
                 ui.notConfigured -> MessageState("فروشگاه تنظیم نشده", "از بخش تنظیمات، آدرس فروشگاه و کلیدهای ووکامرس را وارد کن.")
                 ui.error != null -> MessageState("خطا در جستجو", ui.error, action = {
-                    androidx.compose.material3.TextButton(onClick = vm::search) { Text("تلاش دوباره") }
+                    TextButton(onClick = vm::search) { Text("تلاش دوباره") }
                 })
                 ui.searched && ui.items.isEmpty() -> MessageState("نتیجه‌ای پیدا نشد", "عبارت دیگری را جستجو کن.")
                 !ui.searched -> MessageState("محصولی را جستجو کن", "فهرست محصولات با اتصال به ووکامرس نمایش داده می‌شود.")
-                else -> LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                else -> PullToRefreshBox(
+                    isRefreshing = ui.refreshing,
+                    onRefresh = vm::refresh,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
-                    items(ui.items, key = { it.id }) { p ->
-                        Card(Modifier.clickable { selected = p }) {
-                            Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(p.name, style = MaterialTheme.typography.titleMedium)
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(ui.items, key = { it.id }) { p ->
+                            Card(Modifier.clickable { selected = p }) {
+                                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(p.name, style = MaterialTheme.typography.titleMedium)
+                                            Text(
+                                                "SKU: ${p.sku.ifBlank { "—" }}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        Spacer(Modifier.width(8.dp))
                                         Text(
-                                            "SKU: ${p.sku.ifBlank { "—" }}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            formatMoney(p.price, settings.currency),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
                                         )
                                     }
-                                    Spacer(Modifier.width(8.dp))
                                     Text(
-                                        formatMoney(p.price, settings.currency),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
+                                        p.stockLabelFa,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (p.stockStatus == StockStatus.OutOfStock) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.primary,
                                     )
                                 }
-                                Text(
-                                    p.stockLabelFa,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (p.stockStatus == StockStatus.OutOfStock) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.primary,
-                                )
                             }
                         }
                     }

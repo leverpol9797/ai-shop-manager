@@ -30,6 +30,23 @@ class AttachmentPolicyTest {
     }
 
     @Test
+    fun `normalize folds aliases parameters and casing`() {
+        assertEquals("image/jpeg", AttachmentPolicy.normalize("image/jpg"))
+        assertEquals("image/jpeg", AttachmentPolicy.normalize("IMAGE/JPEG; charset=binary"))
+        assertEquals("image/png", AttachmentPolicy.normalize("image/x-png"))
+        assertEquals("image/png", AttachmentPolicy.normalize("  Image/PNG  "))
+        assertEquals("application/json", AttachmentPolicy.normalize("application/json"))
+        assertEquals("", AttachmentPolicy.normalize(""))
+    }
+
+    @Test
+    fun `jpg alias is classified as an image`() {
+        assertEquals(AttachmentRef.Kind.Image, AttachmentPolicy.kindOf("image/jpg"))
+        assertEquals(AttachmentRef.Kind.Image, AttachmentPolicy.kindOf("image/pjpeg"))
+        assertNull(AttachmentPolicy.validate("image/jpg", 1_000L))
+    }
+
+    @Test
     fun `validate accepts allowed mimes within their limits`() {
         assertNull(AttachmentPolicy.validate("image/png", 1_000L))
         assertNull(AttachmentPolicy.validate("text/plain", 1_000L))

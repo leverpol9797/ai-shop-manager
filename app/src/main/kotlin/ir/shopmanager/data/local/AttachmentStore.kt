@@ -98,7 +98,23 @@ object AttachmentPolicy {
         return truncated + extension
     }
 
-    private fun normalize(mime: String): String = mime.substringBefore(';').trim().lowercase(Locale.US)
+    /** Aliases some content providers report instead of the registered MIME type. */
+    private val mimeAliases = mapOf(
+        "image/jpg" to "image/jpeg",
+        "image/pjpeg" to "image/jpeg",
+        "image/x-png" to "image/png",
+    )
+
+    /**
+     * Canonical form of [mime]: parameters dropped, trimmed, lowercased and aliases folded onto
+     * the registered name. Several providers report a JPEG as `image/jpg`; without folding it,
+     * the picker would classify the file as [AttachmentRef.Kind.Other] and reject it, so the
+     * model would never see the image.
+     */
+    fun normalize(mime: String): String {
+        val base = mime.substringBefore(';').trim().lowercase(Locale.US)
+        return mimeAliases[base] ?: base
+    }
 
     private fun extensionFor(mime: String): String = when (normalize(mime)) {
         "image/png" -> ".png"
@@ -155,7 +171,9 @@ class AttachmentStore(private val rootDir: File) {
      */
     suspend fun save(input: InputStream, displayName: String?, mimeType: String?): Outcome<AttachmentRef> =
         withContext(Dispatchers.IO) {
-            val mime = mimeType?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MIME
+            // Stored canonical: the runtime input mapping and the provider wire format compare
+            // exact MIME strings, so `IMAGE/PNG` or `image/jpg` must not survive to disk.
+            val mime = AttachmentPolicy.normalize(mimeType?.trim().orEmpty().ifEmpty { DEFAULT_MIME })
             val kind = AttachmentPolicy.kindOf(mime)
             AttachmentPolicy.validate(mime, 0L)?.let { return@withContext Outcome.Err(AppError.Unknown(it)) }
             val cap = when (kind) {

@@ -46,5 +46,11 @@ class SecretStore(context: Context) {
         const val WOO_CONSUMER_SECRET = "woo_consumer_secret"
         const val PROVIDER_API_KEY = "provider_api_key"
         const val MCP_HEADER_PREFIX = "mcp_header_"
+
+        /** Steady-format slot for a numbered API key of a profile: "provider_api_key_<profileId>_<index>" */
+        fun keyOf(profileId: Long, index: Int): String = "${KEY_PREFIX}$profileId${INDEX_SEP}$index"
+
+        const val KEY_PREFIX = "provider_api_key_"
+        const val INDEX_SEP = "_"
     }
 }

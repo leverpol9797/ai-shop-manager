@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
@@ -89,12 +90,14 @@ fun LogsScreen(container: AppContainer) {
                 singleLine = true,
                 placeholder = { Text("جستجو در پیام یا برچسب") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (ui.search.isNotEmpty()) {
+                        IconButton(onClick = { vm.setSearch("") }) {
+                            Icon(Icons.Filled.Clear, contentDescription = "پاک کردن جستجو")
+                        }
+                    }
+                },
             )
-            IconButton(onClick = {
-                copy(context, vm.exportText())
-                vm.markCopied()
-                Toast.makeText(context, "در کلیپ‌بورد کپی شد", Toast.LENGTH_SHORT).show()
-            }) { Icon(Icons.Filled.ContentCopy, contentDescription = "کپی همه") }
             IconButton(onClick = { confirmClear = true }) { Icon(Icons.Filled.Delete, contentDescription = "پاک کردن") }
         }
         Row(
@@ -109,11 +112,28 @@ fun LogsScreen(container: AppContainer) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
+            TextButton(onClick = {
+                copy(context, vm.exportText())
+                vm.markCopied()
+                Toast.makeText(context, "در کلیپ‌بورد کپی شد", Toast.LENGTH_SHORT).show()
+            }) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("کپی لاگ")
+            }
             TextButton(onClick = { shareLog(context, vm.shareText()) }) {
                 Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("اشتراک‌گذاری")
             }
+        }
+        if (entries.isEmpty()) {
+            Text(
+                "رویدادی با این فیلتر پیدا نشد.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
+            )
         }
         LazyColumn(
             contentPadding = PaddingValues(bottom = 24.dp),

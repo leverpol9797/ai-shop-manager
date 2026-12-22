@@ -212,6 +212,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                     enabled = !ui.running,
                 )
                 AttachmentChips(items = pendingAttachments, onRemove = vm::removeAttachment)
+                ImageVisionHint(items = pendingAttachments)
                 ChatComposer(
                     value = input,
                     onValueChange = { input = it },
@@ -224,10 +225,15 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     }
 
     if (historyOpen) {
+        // The drawer's «کپی گفتگو» copies what is on screen, including a partial streamed reply.
+        val transcript = ui.items + if (ui.streaming.isNotBlank()) listOf(ChatItem.Assistant(ui.streaming)) else emptyList()
         SessionDrawerDialog(
             sessions = ui.sessions.map { ui.summaryOf(it) },
+            activeSessionId = ui.sessionId,
+            transcript = transcript,
             onOpen = { vm.openSession(it); historyOpen = false },
             onDelete = vm::deleteSession,
+            onRename = vm::renameSession,
             onDismiss = { historyOpen = false },
         )
     }

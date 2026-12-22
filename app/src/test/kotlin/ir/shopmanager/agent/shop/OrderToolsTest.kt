@@ -3,6 +3,7 @@ package ir.shopmanager.agent.shop
 import ir.shopmanager.agent.RiskLevel
 import ir.shopmanager.core.common.AppError
 import ir.shopmanager.core.common.Outcome
+import ir.shopmanager.core.model.Customer
 import ir.shopmanager.core.model.OrderDetail
 import ir.shopmanager.core.model.OrderLine
 import ir.shopmanager.core.model.OrderSummary
@@ -50,6 +51,10 @@ class OrderToolsTest {
             detailIds += id
             return orderDetailOutcome
         }
+
+        override suspend fun customers(page: Int, search: String): Outcome<List<Customer>> = Outcome.Ok(emptyList())
+
+        override suspend fun customer(id: Long): Outcome<Customer> = Outcome.Err(AppError.NotFound())
     }
 
     private fun tools(store: FakeStore) =

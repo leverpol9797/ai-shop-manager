@@ -12,6 +12,7 @@ import ir.shopmanager.agent.dev.DeveloperWorkspace
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.registry.RegisteredTool
 import ir.shopmanager.agent.registry.ToolRegistry
+import ir.shopmanager.agent.shop.CustomerTools
 import ir.shopmanager.agent.shop.OrderTools
 import ir.shopmanager.agent.self.AppEnvironment
 import ir.shopmanager.agent.self.MemoryStore
@@ -276,6 +277,7 @@ fun buildAgentTools(
     container.wooStore(storeUrl)?.let { store ->
         tools += ShopTools(store, currency).all().filter { it.name != "audit.recent" }
         tools += OrderTools(store, currency).all()
+        tools += CustomerTools(store).all()
         container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency).all() }
     }
     // The audit trail lives in the local Room table, not in the store: read it even when no

@@ -187,6 +187,36 @@ class SessionStoreTest {
     }
 
     @Test
+    fun `renameSession changes the title but keeps createdAt and updatedAt`() = runTest {
+        val dao = FakeAgentDao()
+        val store = store(dao)
+        store.touchSession(sessionId, "قدیمی", "model-a")
+        val before = dao.sessionRows.single()
+
+        store.renameSession(sessionId, "  نام تازه  ")
+
+        val after = dao.sessionRows.single()
+        assertEquals("نام تازه", after.title)
+        assertEquals(before.createdAt, after.createdAt)
+        // Renaming is not activity: the drawer order must not change.
+        assertEquals(before.updatedAt, after.updatedAt)
+    }
+
+    @Test
+    fun `renameSession ignores blank titles, unknown sessions and no-ops`() = runTest {
+        val dao = FakeAgentDao()
+        val store = store(dao)
+        store.touchSession(sessionId, "نام", "model-a")
+        val before = dao.sessionRows.single()
+
+        store.renameSession(sessionId, "   ")
+        store.renameSession("s-missing", "هرچی")
+        store.renameSession(sessionId, "نام")
+
+        assertEquals(listOf(before), dao.sessionRows)
+    }
+
+    @Test
     fun `error rows written by the chat UI are not replayed into model history`() = runTest {
         val dao = FakeAgentDao()
         val store = store(dao)

@@ -1,5 +1,6 @@
 package ir.shopmanager.agent.runtime
 
+import cc.noharry.agent.InputPart
 import cc.noharry.agent.spi.ToolCallContext
 import ir.shopmanager.agent.AgentTool
 import ir.shopmanager.agent.RiskLevel
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -147,5 +149,70 @@ class KmpAgentRuntimeTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    // --- image attachment mapping -----------------------------------------------------------
+
+    private fun runtime(dir: File) = KmpAgentRuntime(dir, { "test-key" }, "https://example.invalid/v1", "test-model")
+
+    private fun withRuntime(block: (KmpAgentRuntime) -> Unit) {
+        val dir = File(System.getProperty("java.io.tmpdir"), "kmp-agent-runtime-test-${System.nanoTime()}")
+        try {
+            block(runtime(dir))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `png attachment becomes an image part with the same bytes`() = withRuntime { runtime ->
+        val bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+        val part = runtime.run { ir.shopmanager.agent.MessageAttachment("image/png", bytes, "a.png").toInputPart() }
+
+        assertTrue(part is InputPart.Image)
+        part as InputPart.Image
+        assertEquals("image/png", part.mimeType)
+        assertTrue(bytes.contentEquals(part.bytes))
+    }
+
+    @Test
+    fun `mime is canonicalized before it becomes an image part`() = withRuntime { runtime ->
+        val bytes = byteArrayOf(1, 2, 3)
+        val upper = runtime.run { ir.shopmanager.agent.MessageAttachment("IMAGE/PNG; charset=binary", bytes).toInputPart() }
+        val jpg = runtime.run { ir.shopmanager.agent.MessageAttachment("image/jpg", bytes).toInputPart() }
+
+        assertEquals("image/png", (upper as InputPart.Image).mimeType)
+        assertEquals("image/jpeg", (jpg as InputPart.Image).mimeType)
+    }
+
+    @Test
+    fun `unsupported image mime is rejected instead of being sent`() = withRuntime { runtime ->
+        val gif = runtime.run { ir.shopmanager.agent.MessageAttachment("image/gif", byteArrayOf(1, 2, 3)).toInputPart() }
+
+        assertNull(gif)
+        assertTrue(
+            AttachmentInputRules.imageRejectionMessage("image/gif", 3)!!.contains("پشتیبانی نمی‌شود"),
+        )
+    }
+
+    @Test
+    fun `empty or oversized image is rejected`() = withRuntime { runtime ->
+        val empty = runtime.run { ir.shopmanager.agent.MessageAttachment("image/png", ByteArray(0)).toInputPart() }
+        val oversized = runtime.run {
+            ir.shopmanager.agent.MessageAttachment("image/png", ByteArray(AttachmentInputRules.MAX_MODEL_IMAGE_BYTES + 1)).toInputPart()
+        }
+
+        assertNull(empty)
+        assertNull(oversized)
+    }
+
+    @Test
+    fun `text attachment becomes a text part with a file header`() = withRuntime { runtime ->
+        val part = runtime.run { ir.shopmanager.agent.MessageAttachment("text/plain", "سلام".toByteArray(), "notes.txt").toInputPart() }
+
+        assertTrue(part is InputPart.Text)
+        part as InputPart.Text
+        assertTrue(part.text.contains("notes.txt"))
+        assertTrue(part.text.contains("سلام"))
     }
 }

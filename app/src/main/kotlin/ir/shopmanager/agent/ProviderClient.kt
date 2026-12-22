@@ -91,6 +91,51 @@ data class ToolSpec(
 )
 
 /**
+ * Cursor over the API keys of one provider profile, used for failover inside a request.
+ *
+ * The index is plain in-memory state: it lives only for the process lifetime (normally one
+ * instance per request) and is never persisted. [onFailure] advances to the next key only for
+ * auth, quota and rate-limit failures (401/403/429); any other status keeps the current key and
+ * returns false, so the caller stops retrying. Log with [positionLabel], which contains the
+ * index but never key material.
+ */
+class KeyRotator(private val keys: List<String>) {
+    private var index = 0
+
+    val size: Int get() = keys.size
+
+    /** Zero-based position of [current]; exposed for tests and labels. */
+    val position: Int get() = index
+
+    /** The key to use now, or null when the list is empty. */
+    fun current(): String? = keys.getOrNull(index)
+
+    /**
+     * Reports a failed attempt with [statusCode]. Returns true when the caller should retry with
+     * the next key: only 401/403/429 advance the cursor, and only while another key is left.
+     */
+    fun onFailure(statusCode: Int?): Boolean {
+        if (statusCode == null || statusCode !in RETRYABLE_STATUS) return false
+        if (index + 1 >= keys.size) return false
+        index++
+        return true
+    }
+
+    /** Goes back to the first key, e.g. when a request starts over. */
+    fun reset() {
+        index = 0
+    }
+
+    /** Log-safe label such as `key index 2/3`; never contains key material. */
+    fun positionLabel(): String = "key index ${index + 1}/$size"
+
+    companion object {
+        /** Statuses meaning "this key is bad or out of quota", so another key may work. */
+        val RETRYABLE_STATUS: Set<Int> = setOf(401, 403, 429)
+    }
+}
+
+/**
  * Minimal OpenAI-compatible Chat Completions client with SSE streaming and tool calls.
  * Base URL is user-configurable; the key is passed per call from the Keystore.
  */
@@ -140,7 +185,7 @@ class OpenAiCompatibleClient(
     suspend fun probe(baseUrl: String, apiKey: String, model: String): ProviderEvent = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val url = endpoint(baseUrl, "chat/completions")?.toString() ?: return@withContext ProviderEvent.Failed("آدرس سرویس مدل معتبر نیست.")
         if (apiKey.isBlank()) return@withContext ProviderEvent.Failed("کلید API خالی است.")
-        logger?.i("Agent", "probe model=$model keyLen=${apiKey.length} keyPrefix=${apiKey.take(3)}")
+        logger?.i("Agent", "probe model=$model keySet=${apiKey.isNotBlank()}")
         val payload = buildJsonObject {
             put("model", model)
             put("max_tokens", 8)
@@ -158,13 +203,13 @@ class OpenAiCompatibleClient(
                     logger?.i("Agent", "probe ok")
                     ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, "اتصال سرویس مدل برقرار است."))
                 } else {
-                    logger?.e("Agent", "probe HTTP ${response.code}: ${body.take(300)}")
+                    logger?.e("Agent", "probe HTTP ${response.code}")
                     ProviderEvent.Failed(httpErrorMessage(response.code, body) + " (HTTP ${response.code})")
                 }
             }
         } catch (e: IOException) {
             logger?.e("Agent", "probe I/O error", e)
-            ProviderEvent.Failed("اتصال برقرار نشد: ${e.message ?: "خطای شبکه"}")
+            ProviderEvent.Failed(ProviderErrors.networkMessageFa(e.message))
         }
     }
 
@@ -215,7 +260,7 @@ class OpenAiCompatibleClient(
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     val err = response.body?.string().orEmpty().take(400)
-                    logger?.e("Agent", "provider HTTP ${response.code}: $err")
+                    logger?.e("Agent", "provider HTTP ${response.code}")
                     emit(ProviderEvent.Failed(httpErrorMessage(response.code, err)))
                     return@use
                 }
@@ -245,7 +290,7 @@ class OpenAiCompatibleClient(
             emit(ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, text.toString(), finalCalls)))
         } catch (e: IOException) {
             logger?.e("Agent", "provider I/O error", e)
-            emit(ProviderEvent.Failed("اتصال به سرویس مدل برقرار نشد: ${e.message ?: "خطای شبکه"}"))
+            emit(ProviderEvent.Failed(ProviderErrors.networkMessageFa(e.message)))
         }
     }.flowOn(Dispatchers.IO)
 
@@ -269,23 +314,25 @@ class OpenAiCompatibleClient(
         return base.newBuilder().addPathSegments(path).build()
     }
 
-    private fun httpError(code: Int): AppError = when (code) {
-        401 -> AppError.Unauthorized("کلید API سرویس مدل نامعتبر است.")
-        403 -> AppError.Forbidden("دسترسی سرویس مدل به این درخواست مجاز نیست.")
-        404 -> AppError.NotFound("مدل یا آدرس سرویس پیدا نشد. Base URL و نام مدل را بررسی کن.")
-        429 -> AppError.RateLimited("محدودیت درخواست یا اعتبار حساب سرویس مدل.")
-        in 500..599 -> AppError.Server(code, "خطای سرور سرویس مدل ($code).")
-        else -> AppError.Server(code, "خطای سرویس مدل ($code).")
+    /** Typed error for the model list; the text comes from the shared [ProviderErrors] table. */
+    private fun httpError(code: Int): AppError {
+        val message = ProviderErrors.httpCodeMessageFa(code)
+        return when (code) {
+            401 -> AppError.Unauthorized(message)
+            403 -> AppError.Forbidden(message)
+            404 -> AppError.NotFound(message)
+            429 -> AppError.RateLimited(message)
+            else -> AppError.Server(code, message)
+        }
     }
 
-    private fun httpErrorMessage(code: Int, body: String): String = when (code) {
-        401 -> "کلید API سرویس مدل نامعتبر است."
-        403 -> "دسترسی سرویس مدل به این درخواست مجاز نیست."
-        404 -> "مدل یا آدرس سرویس پیدا نشد. Base URL و نام مدل را بررسی کن."
-        429 -> "محدودیت درخواست یا اعتبار حساب سرویس مدل."
-        in 500..599 -> "خطای سرور سرویس مدل ($code)."
-        else -> "خطای سرویس مدل ($code): ${body.take(160)}"
-    }
+    /**
+     * User-facing failure text. Only the status code is mapped; [body] is never echoed, so a
+     * provider response can not leak into the chat or the log.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun httpErrorMessage(code: Int, body: String): String =
+        ProviderErrors.httpCodeMessageFa(code)
 
     private class MutableCall(val index: Int) {
         var id: String? = null

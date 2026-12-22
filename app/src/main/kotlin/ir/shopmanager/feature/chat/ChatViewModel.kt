@@ -26,7 +26,6 @@ import ir.shopmanager.agent.self.terminalAvailable
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.runtime.KmpAgentRuntime
-import ir.shopmanager.agent.runtime.LocalHarnessRuntime
 import ir.shopmanager.agent.runtime.TurnCompletionRules
 import ir.shopmanager.agent.runtime.TurnRequest
 import ir.shopmanager.agent.runtime.TurnSink
@@ -36,6 +35,7 @@ import ir.shopmanager.agent.session.StoredAttachment
 import ir.shopmanager.data.local.McpServerEntity
 import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.AgentSessionEntity
+import ir.shopmanager.data.local.AttachmentPolicy
 import ir.shopmanager.data.local.AttachmentRef
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.data.secure.SecretStore
@@ -75,6 +75,34 @@ private data class RuntimeKey(
     /** Never prints the key: this object may end up in a log line. */
     override fun toString(): String =
         "RuntimeKey(sessionId=$sessionId, baseUrl=$baseUrl, model=$model, apiKey=***)"
+}
+
+/**
+ * One in-flight turn, independent of the conversation currently shown.
+ *
+ * [history] is the turn's own snapshot of the model context (forked from the visible
+ * conversation at send time) and [items]/[streaming] are its transcript. The ViewModel's shared
+ * `history` and [ChatUi] belong to whichever conversation is visible and may be replaced by
+ * [ChatViewModel.openSession] at any time; this object is the only state the turn reads and
+ * writes, so a session switch can neither corrupt its result nor let it leak into another chat.
+ *
+ * Only one turn exists at a time (the KMP runtime is a single, session-bound instance), and all
+ * its fields are touched on the main thread from the turn's own coroutine.
+ */
+private class RunningTurn(
+    val sessionId: String,
+    val tag: String,
+    val title: String,
+    val model: String,
+    val history: MutableList<ChatMessage>,
+    val items: MutableList<ChatItem>,
+) {
+    var job: Job? = null
+    var streaming: String = ""
+    /** Messages the runtime added to [history]; logged as a count at the end. */
+    var producedMessages: Int = 0
+    /** Set when its conversation is deleted: the turn must not re-create the deleted rows. */
+    var abandoned: Boolean = false
 }
 
 /** Lifecycle of one tool call shown as a card in the transcript. */
@@ -149,9 +177,8 @@ class ChatViewModel(
     fun onSettingsChanged(newSettings: ShopSettings) {
         val previous = settings
         settings = newSettings
-        // A runtime of the other engine would sit idle holding its store handle; the next KMP
-        // turn creates a fresh one. A running turn owns its runtime until it finishes.
-        if (newSettings.runtimeEngine != previous.runtimeEngine && !_ui.value.running) releaseRuntimeAsync()
+        // The runtime is the only engine now; a change of endpoint/model recreates it on the
+        // next turn through RuntimeKey. A running turn owns its runtime until it finishes.
         if (newSettings.providerBaseUrl != lastModelsBaseUrl) fetchModels()
         // Profile/terminal changes alter the offered tool set; keeping the badge stale until the
         // next send would make it disagree with what the agent actually has.
@@ -197,9 +224,31 @@ class ChatViewModel(
     @Volatile
     private var kmpRuntimeKey: RuntimeKey? = null
 
-    private var runJob: Job? = null
     private var countsJob: Job? = null
+    /**
+     * Model context of the conversation currently shown. A running turn never touches it: it
+     * works on its own [RunningTurn.history] snapshot, so [openSession] may swap this list while
+     * a turn of another conversation is still running.
+     */
     private val history = mutableListOf<ChatMessage>()
+
+    /**
+     * The turn in flight, if any. It keeps running when the user opens or creates another
+     * conversation; only [cancel] stops it. Null between turns.
+     */
+    @Volatile
+    private var runningTurn: RunningTurn? = null
+
+    /**
+     * Serializes loading a conversation into [history] with persisting a finished turn's
+     * snapshot: otherwise an open could read the rows before the turn's replace and then
+     * overwrite the in-memory history with that stale copy.
+     */
+    private val sessionHistoryMutex = Mutex()
+
+    /** Bumped on every open: a load that lost the race must not install its stale history. */
+    private var sessionOpenGeneration = 0
+
     private var enabledMcpServers: List<McpServerEntity> = emptyList()
     private var lastModelsBaseUrl: String? = null
     /** MCP tools of the last turn, reused when only the badge is recomputed (no reconnecting). */
@@ -215,6 +264,9 @@ class ChatViewModel(
     """.trimIndent()
 
     init {
+        // The approval scope is the conversation currently shown; every session switch below
+        // re-binds it, so a grant can never outlive (or leak into) another conversation.
+        approvals.startSession(_ui.value.sessionId)
         viewModelScope.launch {
             approvals.current.collect { pending ->
                 _ui.value = _ui.value.copy(pendingApproval = pending)
@@ -241,6 +293,21 @@ class ChatViewModel(
 
     private fun newSessionId() = "s-" + UUID.randomUUID().toString().take(13)
 
+    /** Whether a turn is running, in this or in another conversation (the stop button's state). */
+    private fun isTurnRunning(): Boolean = runningTurn != null
+
+    /**
+     * Binds the approval manager to the conversation that owns the visible dialog: the running
+     * turn's conversation while one runs (the user may have switched away), else the visible one.
+     * Grants are scoped per conversation inside the manager, so this never shares them.
+     */
+    private fun bindApprovalScope() {
+        approvals.startSession(runningTurn?.sessionId ?: _ui.value.sessionId)
+    }
+
+    /** Short turn id correlating the log lines of one UI turn; never contains user data. */
+    private fun newTurnTag(): String = "turn=" + UUID.randomUUID().toString().replace("-", "").take(8)
+
     fun selectModel(model: String) {
         _selectedModel.value = model
     }
@@ -251,7 +318,7 @@ class ChatViewModel(
      * [MAX_PENDING_ATTACHMENTS] files are kept and any failure is shown as a Persian error row.
      */
     fun addAttachment(uri: Uri) {
-        if (_ui.value.running) return
+        if (isTurnRunning()) return
         if (_pendingAttachments.value.size >= MAX_PENDING_ATTACHMENTS) {
             appendItem(ChatItem.Error("حداکثر ${MAX_PENDING_ATTACHMENTS.toPersianCount()} پیوست برای هر پیام مجاز است."))
             return
@@ -327,10 +394,10 @@ class ChatViewModel(
     }
 
     fun newSession() {
-        cancel()
-        // A new conversation starts from scratch: grants of the previous one must not leak in.
-        approvals.clearSessionGrants()
-        releaseRuntimeAsync()
+        // A running turn belongs to its own conversation and keeps going: only the stop button
+        // cancels. Its runtime and history are no longer needed by the new conversation, but
+        // the runtime is only released once the turn has finished (see the turn's cleanup).
+        val previousSessionId = _ui.value.sessionId
         history.clear()
         lastUserText = null
         lastUserPending = emptyList()
@@ -344,74 +411,122 @@ class ChatViewModel(
             modelsError = _ui.value.modelsError,
             activeToolCount = _ui.value.activeToolCount,
             mcpConnectedCount = _ui.value.mcpConnectedCount,
+            // A turn of another conversation may still run: the stop control must stay reachable.
+            running = isTurnRunning(),
         )
+        // A new conversation starts from scratch: grants of the previous one must not leak in.
+        // While a turn of another conversation runs, its scope stays bound (see bindApprovalScope).
+        bindApprovalScope()
+        container.logger.i("Chat", "session switch: new session $previousSessionId -> ${_ui.value.sessionId} running=${isTurnRunning()}")
     }
 
+    /**
+     * Shows another conversation. A running turn of the previous one is not cancelled: it keeps
+     * running on its own snapshot and saves its result into its own session (see
+     * [RunningTurn]). [history] is swapped for the opened conversation's rows, which is safe
+     * because the turn no longer reads it.
+     */
     fun openSession(session: AgentSessionEntity) {
-        if (_ui.value.running) return
-        // Switching conversations drops the previous one's "always" grants.
-        approvals.clearSessionGrants()
-        releaseRuntimeAsync()
+        container.logger.i("Chat", "session switch: open ${_ui.value.sessionId} -> ${session.id} running=${isTurnRunning()}")
+        val generation = ++sessionOpenGeneration
         _pendingAttachments.value = emptyList()
         lastUserPending = emptyList()
         viewModelScope.launch {
-            val stored = container.sessionStore.loadHistory(session.id)
-            history.clear()
-            history.addAll(stored)
-            // Attachments are not rehydrated into history (their bytes would blow the request
-            // size); the persisted metadata is enough to show chips for the old messages.
-            val storedAttachments: Map<Long, List<StoredAttachment>> = runCatching {
-                container.sessionStore.loadStoredAttachments(session.id)
-            }.getOrDefault(emptyMap())
-            // Retry re-sends this content as-is (it already contains inlined file text), so the
-            // pending list stays empty: re-queuing the files would duplicate their content.
-            lastUserText = stored.lastOrNull { it.role == Role.User }?.content
-            // Rebuild the visible transcript from the full model history: assistant tool calls
-            // become tool cards (paired with their tool results), so an agent reply is never lost
-            // just because its text was empty.
-            // Raw rows keep the attachments keyed by row id; user rows appear in the same order
-            // as the user messages of loadHistory (which only drops UI-only rows).
-            val userAttachments: List<List<AttachmentRef>> = container.database.agentDao().messages(session.id)
-                .filter { it.role == STORED_ROLE_USER }
-                .map { row -> storedAttachments[row.id].orEmpty().map { it.toAttachmentRef() } }
-            val items = buildList {
-                val pendingCalls = ArrayDeque<String>()
-                var userIndex = 0
-                stored.forEach { m ->
-                    when (m.role) {
-                        Role.User -> {
-                            add(ChatItem.User(m.content, userAttachments.getOrNull(userIndex).orEmpty()))
-                            userIndex++
-                        }
-                        Role.Assistant -> {
-                            if (m.content.isNotBlank()) add(ChatItem.Assistant(m.content))
-                            m.toolCalls.forEach { call ->
-                                pendingCalls.addLast(call.name)
-                                add(ChatItem.ToolCall(call.name, call.argumentsJson.take(120), ToolStatus.Running))
+            sessionHistoryMutex.withLock {
+                val stored = container.sessionStore.loadHistory(session.id)
+                // A newer open (or a deleted session) won the race: do not install stale rows.
+                if (generation != sessionOpenGeneration) return@withLock
+                history.clear()
+                history.addAll(stored)
+                // Attachments are not rehydrated into history (their bytes would blow the request
+                // size); the persisted metadata is enough to show chips for the old messages.
+                val storedAttachments: Map<Long, List<StoredAttachment>> = runCatching {
+                    container.sessionStore.loadStoredAttachments(session.id)
+                }.getOrDefault(emptyMap())
+                // Retry re-sends this content as-is (it already contains inlined file text), so the
+                // pending list stays empty: re-queuing the files would duplicate their content.
+                lastUserText = stored.lastOrNull { it.role == Role.User }?.content
+                // Rebuild the visible transcript from the full model history: assistant tool calls
+                // become tool cards (paired with their tool results), so an agent reply is never lost
+                // just because its text was empty.
+                // Raw rows keep the attachments keyed by row id; user rows appear in the same order
+                // as the user messages of loadHistory (which only drops UI-only rows).
+                val userAttachments: List<List<AttachmentRef>> = container.database.agentDao().messages(session.id)
+                    .filter { it.role == STORED_ROLE_USER }
+                    .map { row -> storedAttachments[row.id].orEmpty().map { it.toAttachmentRef() } }
+                val items = buildList {
+                    val pendingCalls = ArrayDeque<String>()
+                    var userIndex = 0
+                    stored.forEach { m ->
+                        when (m.role) {
+                            Role.User -> {
+                                add(ChatItem.User(m.content, userAttachments.getOrNull(userIndex).orEmpty()))
+                                userIndex++
                             }
-                        }
-                        Role.Tool -> {
-                            val name = pendingCalls.removeFirstOrNull() ?: m.content.substringBefore(" → ")
-                            val index = indexOfLast { it is ChatItem.ToolCall && it.status == ToolStatus.Running }
-                            if (index >= 0) {
-                                val card = get(index) as ChatItem.ToolCall
-                                set(index, card.copy(status = ToolStatus.Ok, resultText = m.content))
-                            } else {
-                                add(ChatItem.ToolCall(name, "", ToolStatus.Ok, m.content))
+                            Role.Assistant -> {
+                                if (m.content.isNotBlank()) add(ChatItem.Assistant(m.content))
+                                m.toolCalls.forEach { call ->
+                                    pendingCalls.addLast(call.name)
+                                    add(ChatItem.ToolCall(call.name, call.argumentsJson.take(120), ToolStatus.Running))
+                                }
                             }
+                            Role.Tool -> {
+                                val name = pendingCalls.removeFirstOrNull() ?: m.content.substringBefore(" → ")
+                                val index = indexOfLast { it is ChatItem.ToolCall && it.status == ToolStatus.Running }
+                                if (index >= 0) {
+                                    val card = get(index) as ChatItem.ToolCall
+                                    set(index, card.copy(status = ToolStatus.Ok, resultText = m.content))
+                                } else {
+                                    add(ChatItem.ToolCall(name, "", ToolStatus.Ok, m.content))
+                                }
+                            }
+                            else -> Unit
                         }
-                        else -> Unit
                     }
                 }
+                // The turn of this conversation is still live: show its transcript and its
+                // model history instead of the rows persisted so far (only the user message).
+                val liveTurn = runningTurn?.takeIf { it.sessionId == session.id }
+                if (liveTurn != null) {
+                    history.clear()
+                    history.addAll(liveTurn.history)
+                }
+                _ui.value = _ui.value.copy(
+                    sessionId = session.id,
+                    items = liveTurn?.items?.toList() ?: items,
+                    streaming = liveTurn?.streaming.orEmpty(),
+                    // The stop control stays available while a turn of another conversation runs.
+                    running = isTurnRunning(),
+                )
+                // Switching conversations drops the previous one's "always" grants, unless a
+                // turn of another conversation is still running: its dialog stays its own.
+                bindApprovalScope()
             }
-            _ui.value = _ui.value.copy(sessionId = session.id, items = items, streaming = "")
         }
     }
 
+    /**
+     * Renames a stored conversation (drawer long-press / edit action). The header flow from the
+     * database refreshes the drawer row; a blank name is ignored.
+     */
+    fun renameSession(session: AgentSessionEntity, title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch { runCatching { container.sessionStore.renameSession(session.id, trimmed) } }
+    }
+
     fun deleteSession(session: AgentSessionEntity) {
-        // Deleting a conversation ends its approval scope too (newSession does it again when
-        // the deleted one is the open one).
-        approvals.clearSessionGrants()
+        // Deleting a conversation ends its approval scope too (newSession binds the successor
+        // when the deleted one was the open one).
+        approvals.endSession(session.id)
+        // A turn of the deleted conversation must not re-create its rows when it finishes; it
+        // keeps running (its result is simply discarded) because only the stop button cancels.
+        runningTurn?.let { turn ->
+            if (turn.sessionId == session.id) {
+                turn.abandoned = true
+                container.logger.i("Chat", "${turn.tag} session ${session.id} deleted while its turn runs; result will be discarded")
+            }
+        }
         viewModelScope.launch {
             container.sessionStore.deleteSession(session.id)
             _ui.value = _ui.value.copy(sessionCounts = _ui.value.sessionCounts - session.id)
@@ -427,7 +542,7 @@ class ChatViewModel(
      */
     fun retry() {
         val text = lastUserText ?: return
-        if (_ui.value.running) return
+        if (isTurnRunning()) return
         // The original message is rebuilt from the stored files; when they are gone (or the
         // session was reopened), lastUserText is re-sent as-is instead.
         val requeue = _pendingAttachments.value.isEmpty() &&
@@ -457,13 +572,14 @@ class ChatViewModel(
      */
     fun send(text: String, echoUser: Boolean = true) {
         val pending = _pendingAttachments.value
-        if ((text.isBlank() && pending.isEmpty()) || _ui.value.running) return
+        if ((text.isBlank() && pending.isEmpty()) || isTurnRunning()) return
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY)
         if (apiKey.isNullOrBlank()) {
             _ui.value = _ui.value.copy(notConfigured = true)
             return
         }
         val sessionId = _ui.value.sessionId
+        val turnTag = newTurnTag()
         // Text files are inlined into the content (the provider also formats text attachments,
         // but the persisted turn and the KMP engine only see plain content). Images travel as
         // binary attachments, which both the provider and the runtime understand.
@@ -483,28 +599,58 @@ class ChatViewModel(
         }
         val binary = pending.mapNotNull { ref: AttachmentRef ->
             if (!ref.isImageAttachment()) return@mapNotNull null
-            val bytes: ByteArray = container.attachmentStore.readBytes(ref) ?: return@mapNotNull null
-            MessageAttachment(ref.mimeType, bytes, ref.fileName)
+            val bytes: ByteArray = container.attachmentStore.readBytes(ref) ?: run {
+                container.logger.w("Chat", "$turnTag image dropped mime=${ref.mimeType}: bytes unreadable")
+                return@mapNotNull null
+            }
+            // Canonical mime: `IMAGE/PNG`/`image/jpg` would be dropped by the runtime and the
+            // provider, which compare exact strings.
+            val mime = AttachmentPolicy.normalize(ref.mimeType)
+            // Size and type only: never the content or the path.
+            container.logger.i("Chat", "$turnTag image attached mime=$mime bytes=${bytes.size}")
+            MessageAttachment(mime, bytes, ref.fileName)
         }
-        container.logger.i("Chat", "send session=$sessionId chars=${content.length} model=${_selectedModel.value} attachments=${pending.size}")
+        // Metadata only: never the message text or the file contents.
+        container.logger.i(
+            "Chat",
+            "$turnTag send session=$sessionId chars=${content.length} model=${_selectedModel.value} " +
+                "attachments=${pending.size} mimes=${pending.map { it.mimeType }.distinct()} " +
+                "bytes=${pending.sumOf { it.sizeBytes }}",
+        )
         val userMessage = ChatMessage(Role.User, content, attachments = binary)
+        // The visible conversation gets the user message now (retry and openSession read it);
+        // the turn then works on its own snapshot from here on, because the visible history
+        // belongs to the conversation on screen and openSession may replace it while it runs.
         history.add(userMessage)
+        val turn = RunningTurn(
+            sessionId = sessionId,
+            tag = turnTag,
+            title = titleOf(text),
+            model = _selectedModel.value,
+            history = TurnHistorySnapshot.fork(history),
+            items = _ui.value.items.toMutableList(),
+        )
+        runningTurn = turn
         lastUserText = text
         // Remembered so «تلاش دوباره» can rebuild the exact same message after a failure.
         lastUserPending = pending
-        if (echoUser) appendItem(ChatItem.User(text, pending))
+        if (echoUser) {
+            turn.items += ChatItem.User(text, pending)
+            appendItem(ChatItem.User(text, pending))
+        }
         // The message is on its way: the files stay in the store (the persisted message
         // references them) but leave the composer so they are not sent twice.
         _pendingAttachments.value = emptyList()
         _ui.value = _ui.value.copy(running = true, streaming = "", notConfigured = false)
 
-        runJob = viewModelScope.launch {
+        turn.job = viewModelScope.launch {
             // The user message is saved by this coroutine, not in a separate one: a detached
             // insert could land after the full-history replace at the end of the turn and
             // duplicate the message (or re-create the rows it just wrote).
             runCatching { container.sessionStore.saveMessage(sessionId, userMessage) }
             val extra = mutableListOf<AgentTool>()
             val openClients = mutableListOf<McpClient>()
+            try {
             for (server in enabledMcpServers) {
                 val headerName = server.headerName?.takeIf { it.isNotBlank() }
                 val headerValue = headerName?.let { container.secretStore.get(McpServerRepository.headerKey(server.id)) }
@@ -524,58 +670,73 @@ class ChatViewModel(
                         when (val loaded = McpAgentTools(client, serverId, server.name).load()) {
                             is ir.shopmanager.core.common.Outcome.Ok -> extra += loaded.value
                             is ir.shopmanager.core.common.Outcome.Err ->
-                                appendItem(ChatItem.Error("MCP ${server.name}: ${loaded.error.messageFa}"))
+                                appendTurnItem(turn, ChatItem.Error("MCP ${server.name}: ${loaded.error.messageFa}"))
                         }
                     }
                     is ir.shopmanager.core.common.Outcome.Err ->
-                        appendItem(ChatItem.Error("MCP ${server.name}: ${init.error.messageFa}"))
+                        appendTurnItem(turn, ChatItem.Error("MCP ${server.name}: ${init.error.messageFa}"))
                 }
             }
             lastExtraTools = extra
             val tools = buildTools(extra, apiKey)
             _ui.value = _ui.value.copy(activeToolCount = tools.size)
+            // Counts and engine only: no message text, no tool schemas.
+            container.logger.i(
+                "Chat",
+                "$turnTag turn start session=$sessionId tools=${tools.size} engine=kmp",
+            )
+            // The gate of this turn is bound to the conversation it was started in: if the user
+            // switches while it runs, its approval requests are denied instead of being matched
+            // against the new conversation's grants.
+            val turnGate = object : ApprovalGate {
+                override suspend fun request(approval: PendingApproval): ApprovalDecision =
+                    approvals.request(approval, sessionId)
+            }
             // One recorder for both engines: every executed tool call lands in the audit table
             // exactly once, whether the local harness or the KMP runtime dispatched it.
             val auditRecorder: AuditRecorder = DaoAuditRecorder(container.database.auditDao())
             val executor = ToolExecutor(
                 tools = tools.associateBy { it.name },
-                gate = this@ChatViewModel,
+                gate = turnGate,
                 recorder = auditRecorder,
                 logger = container.logger,
             )
-            // Engine choice: the KMP Agent Runtime is the designated core; the local harness stays
-            // as an explicit fallback while the runtime integration is being validated on devices.
+            // Engine choice: the KMP Agent Runtime is the only engine; the local harness is no
+            // longer selectable (see part A).
             val openToolCards = ArrayDeque<Int>()
             val sink = TurnSink { update ->
                 when (update) {
-                    is TurnUpdate.TextDelta -> _ui.value = _ui.value.copy(streaming = _ui.value.streaming + update.text)
+                    is TurnUpdate.TextDelta -> {
+                        turn.streaming += update.text
+                        mirrorTurn(turn)
+                    }
                     is TurnUpdate.ToolStarted -> {
-                        flushStreaming()
-                        openToolCards.addLast(addToolCard(ChatItem.ToolCall(update.name, update.argsSummary, ToolStatus.Running)))
+                        flushTurnStreaming(turn)
+                        openToolCards.addLast(addTurnToolCard(turn, ChatItem.ToolCall(update.name, update.argsSummary, ToolStatus.Running)))
                     }
                     is TurnUpdate.ToolFinished -> {
                         val index = openToolCards.removeFirstOrNull()
-                        updateToolCard(index, ChatItem.ToolCall(update.name, update.summary, if (update.ok) ToolStatus.Ok else ToolStatus.Error, update.result))
+                        updateTurnToolCard(turn, index, ChatItem.ToolCall(update.name, update.summary, if (update.ok) ToolStatus.Ok else ToolStatus.Error, update.result))
                     }
                     is TurnUpdate.Failed -> {
-                        flushStreaming()
-                        appendItem(ChatItem.Error(update.messageFa))
+                        flushTurnStreaming(turn)
+                        appendTurnItem(turn, ChatItem.Error(update.messageFa))
                     }
                     is TurnUpdate.MessageProduced -> {
                         // The runtime's messages (assistant reply with tool calls, tool results)
-                        // are the model context of this session; persistFullHistory saves them.
-                        history.add(update.message)
+                        // are the model context of this turn; its own snapshot is persisted.
+                        turn.history.add(update.message)
+                        turn.producedMessages++
                     }
                     is TurnUpdate.Completed -> {
                         // The adapter streams text only for item ids it recognises; if the
                         // runtime changed them, the buffer is blank and the final text would
                         // vanish. Show it once (never on top of already streamed text).
-                        val missing = TurnCompletionRules.missingFinalText(_ui.value.streaming, update.finalText)
+                        val missing = TurnCompletionRules.missingFinalText(turn.streaming, update.finalText)
                         if (missing != null) {
-                            _ui.value = _ui.value.copy(
-                                items = _ui.value.items + ChatItem.Assistant(missing),
-                                streaming = "",
-                            )
+                            turn.items += ChatItem.Assistant(missing)
+                            turn.streaming = ""
+                            mirrorTurn(turn)
                         }
                     }
                 }
@@ -583,59 +744,82 @@ class ChatViewModel(
             val request = TurnRequest(
                 baseUrl = settings.providerBaseUrl,
                 apiKey = apiKey,
-                model = _selectedModel.value,
-                history = history,
+                model = turn.model,
+                history = turn.history,
                 systemPrompt = systemPrompt,
                 tools = tools,
                 maxSteps = settings.agentMaxSteps,
             )
-            if (settings.runtimeEngine == "local") {
-                LocalHarnessRuntime(
-                    gate = this@ChatViewModel,
-                    audit = container.database.auditDao(),
-                    logger = container.logger,
-                    contextMaxChars = settings.contextMaxChars,
-                    maxIdenticalCalls = settings.loopMaxIdenticalCalls,
-                    maxTotalCalls = settings.loopMaxTotalCalls,
-                    providerTextAttachmentChars = settings.providerTextAttachmentChars,
-                ).runTurn(request, sink)
+            // The KMP Agent Runtime is the only engine: the local harness is no longer selectable.
+            // One runtime per conversation (not per turn): its durable session keeps the
+            // history, so later turns send only the new message instead of the whole
+            // transcript. A different session, base URL, model or key replaces it.
+            val runtime = runtimeFor(RuntimeKey(sessionId, settings.providerBaseUrl, _selectedModel.value, apiKey), auditRecorder)
+            runtime.approvalGate = turnGate
+            // Stamp this turn's id on the runtime lines; the runtime itself is reused.
+            runtime.turnTag = turnTag
+            try {
+                runtime.runTurn(request, sink)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // A cancelled turn must still shut its runtime down: the runtime executes the
+                // turn decoupled from this collector, and shutdown()'s Mutex would throw in
+                // the already cancelled context, leaking it. [cancel] closes it too; the
+                // second close is a no-op.
+                releaseRuntime()
+                throw e
+            }
+            val finalText = turn.streaming
+            if (finalText.isNotBlank()) {
+                turn.items += ChatItem.Assistant(finalText)
+                turn.streaming = ""
+            }
+            // Saved into the turn's OWN conversation, whichever session is visible now: the
+            // transcript shown on screen may already belong to another one (openSession replaced
+            // it), and the turn owns nothing but its snapshot. Even a failed turn is saved: the
+            // user's message and whatever the agent produced must survive, and the error is in
+            // the transcript. The whole conversation, tool calls included, is replaced at once.
+            if (turn.abandoned) {
+                container.logger.i("Chat", "${turn.tag} turn of $sessionId finished after its session was deleted; result discarded")
             } else {
-                // One runtime per conversation (not per turn): its durable session keeps the
-                // history, so later turns send only the new message instead of the whole
-                // transcript. A different session, base URL, model or key replaces it.
-                val runtime = runtimeFor(RuntimeKey(sessionId, settings.providerBaseUrl, _selectedModel.value, apiKey), auditRecorder)
-                runtime.approvalGate = this@ChatViewModel
-                try {
-                    runtime.runTurn(request, sink)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    // A cancelled turn must still shut its runtime down: the runtime executes the
-                    // turn decoupled from this collector, and shutdown()'s Mutex would throw in
-                    // the already cancelled context, leaking it. [cancel] closes it too; the
-                    // second close is a no-op.
-                    releaseRuntime()
-                    throw e
+                sessionHistoryMutex.withLock {
+                    persistFullHistory(sessionId, turn.history)
+                    runCatching { container.sessionStore.trim(sessionId) }
+                    // The visible conversation belongs to this turn again if the user came back
+                    // to it: reinstall its history and transcript.
+                    if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, sessionId)) {
+                        history.clear()
+                        history.addAll(turn.history)
+                        _ui.value = _ui.value.copy(items = turn.items.toList(), streaming = "")
+                    }
+                }
+                runCatching { container.sessionStore.touchSession(sessionId, turn.title, turn.model) }
+                if (!TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, sessionId)) {
+                    // The user is elsewhere: keep the result in its own session and only note it.
+                    container.logger.i("Chat", "${turn.tag} turn of $sessionId finished while another session is open; saved to $sessionId")
                 }
             }
-            val finalText = _ui.value.streaming
-            if (finalText.isNotBlank()) {
-                appendItem(ChatItem.Assistant(finalText))
+            container.logger.i(
+                "Chat",
+                "${turn.tag} turn end session=$sessionId status=${if (turn.job?.isCancelled == true) "cancelled" else "done"} " +
+                    "produced=${turn.producedMessages} items=${turn.items.size} visible=${_ui.value.sessionId}",
+            )
+            } finally {
+                // Runs also on cancellation: the turn record must never outlive its job, or the
+                // next send would be refused forever.
+                openClients.forEach { runCatching { it.close() } }
+                // A switch happened while this turn ran: its runtime no longer belongs to the
+                // visible conversation. Released before the turn is cleared, so no new turn can
+                // pick it up in between (releaseRuntime is safe in a cancelled coroutine).
+                if (_ui.value.sessionId != sessionId) releaseRuntime()
+                if (runningTurn === turn) runningTurn = null
+                // The dialog of the finished turn is gone: the visible conversation owns the
+                // approval scope again (this also drops the turn conversation's grants).
+                approvals.startSession(_ui.value.sessionId)
+                _ui.value = _ui.value.copy(
+                    running = isTurnRunning(),
+                    streaming = if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, sessionId)) "" else _ui.value.streaming,
+                )
             }
-            // The transcript may already belong to another session when the user switched while
-            // this turn ran (openSession loads it into history): saving here would overwrite that
-            // session's rows with this turn's history.
-            if (_ui.value.sessionId == sessionId) {
-                // Saved even after a failed turn: the user's message and whatever the agent produced
-                // must survive a session switch, and the error is visible in the transcript.
-                // The whole conversation, including tool calls and results, is saved at once;
-                // persisting single messages here would race with this replace.
-                persistFullHistory(sessionId)
-                runCatching { container.sessionStore.touchSession(sessionId, titleOf(text), _selectedModel.value) }
-                runCatching { container.sessionStore.trim(sessionId) }
-            } else {
-                container.logger.i("Chat", "turn of $sessionId finished after a session switch; not persisted")
-            }
-            openClients.forEach { runCatching { it.close() } }
-            _ui.value = _ui.value.copy(running = false, streaming = "")
         }
     }
 
@@ -691,8 +875,12 @@ class ChatViewModel(
      * even though the turn's coroutine is already cancelled.
      */
     fun cancel() {
+        // The turn may belong to a conversation the user already switched away from: the stop
+        // button always stops the one turn that is running, whichever session is visible.
+        val turn = runningTurn
         // Read before the launch: by the time the block runs the job may already be cancelled.
-        val activeTurn = runJob?.isActive == true
+        val activeTurn = turn?.job?.isActive == true
+        turn?.tag?.let { container.logger.i("Chat", "$it cancel requested active=$activeTurn session=${turn.sessionId}") }
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             withContext(NonCancellable) {
                 // Deny pending approvals first: a gate call suspended on an approval resumes
@@ -704,13 +892,13 @@ class ChatViewModel(
                     // cancel() only interrupts (it waits for the turn to finish), so shutdown
                     // runs afterwards and cannot be blocked behind the interrupt.
                     kmpRuntime?.cancel()
-                    runJob?.cancel()
+                    turn?.job?.cancel()
                     releaseRuntime()
                 }
             }
         }
         // Keep the partial answer visible instead of dropping it when the user stops the run.
-        flushStreaming()
+        turn?.let { flushTurnStreaming(it) }
         _ui.value = _ui.value.copy(running = false, streaming = "")
     }
 
@@ -734,8 +922,7 @@ class ChatViewModel(
      * The base list is built first so the self-report can see it: [AppEnvironment.terminalEnabled]
      * is derived from the actual terminal tools (`shell`/`terminal.*`) instead of the raw
      * setting, so the agent cannot claim a terminal it does not have (or hide one it does),
-     * e.g. when the profile filters the tools out. `runtimeEngine` and `providerBaseUrl` are
-     * passed through as-is.
+     * e.g. when the profile filters the tools out. `providerBaseUrl` is passed through as-is.
      */
     private fun buildTools(extra: List<AgentTool>, apiKey: String): List<AgentTool> {
         val profile = AgentProfile.fromId(settings.agentProfile)
@@ -774,8 +961,10 @@ class ChatViewModel(
                 mcpServerCount = enabledMcpServers.size,
                 terminalEnabled = terminalAvailable(baseToolNames),
                 toolNames = baseToolNames + SELF_TOOL_NAMES,
-                runtimeEngine = settings.runtimeEngine,
+                // The KMP runtime is the only engine; the stored engine id is no longer read.
+                runtimeEngine = "kmp",
                 providerBaseUrl = settings.providerBaseUrl,
+                modelName = _selectedModel.value,
             ),
         )
     }
@@ -783,40 +972,75 @@ class ChatViewModel(
     /** Recomputes the tool-count badge after a settings change, without waiting for a send. */
     private fun refreshToolCount() {
         // A running turn owns the tool list; its own update at the end of the turn is authoritative.
-        if (_ui.value.running) return
+        if (isTurnRunning()) return
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
         _ui.value = _ui.value.copy(activeToolCount = buildTools(lastExtraTools, apiKey).size)
     }
 
-    /** Moves the live streaming buffer into the transcript as a finished assistant message. */
-    private fun flushStreaming() {
-        val text = _ui.value.streaming
-        if (text.isNotBlank()) {
-            _ui.value = _ui.value.copy(items = _ui.value.items + ChatItem.Assistant(text), streaming = "")
-        }
-    }
+    /**
+     * Whether a turn is running in [sessionId] (the visible one or another): a second turn is
+     * never admitted, because the KMP runtime is one session-bound instance and [history] has a
+     * single owner.
+     */
+    private fun isRunning(sessionId: String): Boolean = runningTurn?.sessionId == sessionId
 
     private fun appendItem(item: ChatItem) {
         _ui.value = _ui.value.copy(items = _ui.value.items + item)
     }
 
-    /** Appends a tool card and returns its index for the completion update. */
-    private fun addToolCard(card: ChatItem.ToolCall): Int {
-        val items = _ui.value.items + card
-        _ui.value = _ui.value.copy(items = items)
-        return items.lastIndex
+    // --- turn-owned transcript helpers -------------------------------------------------------
+    // They write to the RunningTurn only, and mirror into the UI when its conversation is the
+    // visible one, so a turn of another session can never paint into the open transcript.
+
+    /** Mirrors the turn's stream buffer and running flag into the UI it owns. */
+    private fun mirrorTurn(turn: RunningTurn) {
+        if (!TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) return
+        _ui.value = _ui.value.copy(streaming = turn.streaming)
     }
 
-    private fun updateToolCard(index: Int?, card: ChatItem.ToolCall) {
+    private fun appendTurnItem(turn: RunningTurn, item: ChatItem) {
+        turn.items += item
+        if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) {
+            appendItem(item)
+        }
+    }
+
+    /** Moves the turn's live streaming buffer into its transcript as a finished assistant message. */
+    private fun flushTurnStreaming(turn: RunningTurn) {
+        val text = turn.streaming
+        if (text.isNotBlank()) {
+            turn.items += ChatItem.Assistant(text)
+            turn.streaming = ""
+            mirrorTurn(turn)
+        }
+    }
+
+    /** Appends a tool card to the turn and returns its index for the completion update. */
+    private fun addTurnToolCard(turn: RunningTurn, card: ChatItem.ToolCall): Int {
+        turn.items += card
+        if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) {
+            _ui.value = _ui.value.copy(items = _ui.value.items + card)
+        }
+        return turn.items.lastIndex
+    }
+
+    private fun updateTurnToolCard(turn: RunningTurn, index: Int?, card: ChatItem.ToolCall) {
         val i = index
-        val items = _ui.value.items.toMutableList()
-        if (i == null || i !in items.indices) {
+        if (i == null || i !in turn.items.indices) {
             // No matching start event (e.g. resumed mid-run): show the completed card anyway.
-            appendItem(card)
+            appendTurnItem(turn, card)
             return
         }
-        items[i] = card
-        _ui.value = _ui.value.copy(items = items)
+        turn.items[i] = card
+        if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) {
+            val items = _ui.value.items.toMutableList()
+            if (i in items.indices) {
+                items[i] = card
+                _ui.value = _ui.value.copy(items = items)
+            } else {
+                appendItem(card)
+            }
+        }
     }
 
     /** Loads message counts for the session drawer; headers are cheap, counts need one query each. */
@@ -831,11 +1055,15 @@ class ChatViewModel(
         }
     }
 
-    /** Saves the whole in-memory conversation, including tool calls, so it resumes exactly. */
-    private suspend fun persistFullHistory(sessionId: String) {
+    /**
+     * Replaces the stored messages of [sessionId] with [messages], including tool calls, so the
+     * conversation resumes exactly. The caller passes the finished turn's snapshot, never the
+     * shared [history], which may belong to another conversation by then.
+     */
+    private suspend fun persistFullHistory(sessionId: String, messages: List<ChatMessage>) {
         runCatching {
             container.database.agentDao().deleteMessages(sessionId)
-            history.forEach { container.sessionStore.saveMessage(sessionId, it) }
+            messages.forEach { container.sessionStore.saveMessage(sessionId, it) }
         }
     }
 }

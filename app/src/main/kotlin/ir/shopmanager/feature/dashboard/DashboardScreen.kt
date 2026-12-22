@@ -189,7 +189,13 @@ fun DashboardScreen(
                     Text("سفارش‌های اخیر", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
                 }
                 if (ui.orders.isEmpty()) {
-                    item { Text("سفارشی دریافت نشد.", style = MaterialTheme.typography.bodyMedium) }
+                    item {
+                        Text(
+                            if (ui.offlineNotice) "سفارش‌ها دریافت نشدند؛ اتصال را بررسی کن."
+                            else "سفارشی در این بازه نیست.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
                 items(ui.orders, key = { "order-${it.id}" }) { o ->
                     Card(Modifier.clickable { selectedOrder = o }) {
