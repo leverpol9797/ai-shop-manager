@@ -62,8 +62,19 @@ class LocalHarnessRuntime(
     override val engineId: String = "local-harness"
 
     private val provider = OpenAiCompatibleClient(logger)
+    private val loopGuard = ir.shopmanager.agent.loop.LoopGuard()
+    private val contextBudget = ir.shopmanager.agent.loop.ContextBudget()
+    private var stopped = false
 
     override suspend fun runTurn(request: TurnRequest, sink: TurnSink) {
+        stopped = false
+        loopGuard.reset()
+        val budgeted = contextBudget.trim(request.history)
+        if (budgeted.notice != null) {
+            logger?.i("Agent", "context trimmed: ${budgeted.notice}")
+        }
+        request.history.clear()
+        request.history.addAll(budgeted.messages)
         val executor = ToolExecutor(
             tools = request.tools.associateBy { it.name },
             gate = gate,
@@ -88,16 +99,26 @@ class LocalHarnessRuntime(
             },
             onToolEvent = { tool, summary, ok, result ->
                 if (result.isEmpty()) {
+                    // A repeated call stops the run before its side effect executes again.
+                    when (val decision = loopGuard.record(tool, summary)) {
+                        is ir.shopmanager.agent.loop.LoopDecision.Stop -> {
+                            stopped = true
+                            sink.emit(TurnUpdate.Failed(decision.reasonFa))
+                            return@run
+                        }
+                        is ir.shopmanager.agent.loop.LoopDecision.Allow -> Unit
+                    }
                     sink.emit(TurnUpdate.ToolStarted(tool, summary))
                 } else {
                     sink.emit(TurnUpdate.ToolFinished(tool, summary, ok, result))
                 }
             },
         )
-        sink.emit(TurnUpdate.Completed(streaming.toString()))
+        if (!stopped) sink.emit(TurnUpdate.Completed(streaming.toString()))
     }
 
     override suspend fun cancel() {
+        stopped = true
         // The caller cancels the coroutine running runTurn; the loop is cooperative.
     }
 }

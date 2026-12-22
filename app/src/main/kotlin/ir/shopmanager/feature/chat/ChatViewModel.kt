@@ -139,9 +139,6 @@ class ChatViewModel(
 
     /** Last user message of this session, used by «تلاش دوباره» on an error. */
     private var lastUserText: String? = null
-
-    /** Binary attachments of the last user message, re-sent by «تلاش دوباره». */
-    private var lastUserAttachments: List<MessageAttachment> = emptyList()
     private var approvalDeferred: CompletableDeferred<ApprovalDecision>? = null
     private var runJob: Job? = null
     private var countsJob: Job? = null
@@ -190,6 +187,7 @@ class ChatViewModel(
      * [MAX_PENDING_ATTACHMENTS] files are kept and any failure is shown as a Persian error row.
      */
     fun addAttachment(uri: Uri) {
+        if (_ui.value.running) return
         if (_pendingAttachments.value.size >= MAX_PENDING_ATTACHMENTS) {
             appendItem(ChatItem.Error("حداکثر ${MAX_PENDING_ATTACHMENTS.toPersianCount()} پیوست برای هر پیام مجاز است."))
             return
@@ -328,7 +326,12 @@ class ChatViewModel(
         }
     }
 
-    /** Re-sends the last user message after a failed turn, keeping the transcript visible. */
+    /**
+     * Re-sends the last user message after a failed turn, keeping the transcript visible.
+     *
+     * [lastUserText] is the raw text the user typed; the sent message may also carry inlined
+     * file text, so the history is truncated by role rather than by exact content.
+     */
     fun retry() {
         val text = lastUserText ?: return
         if (_ui.value.running) return
@@ -337,12 +340,14 @@ class ChatViewModel(
         _ui.value = _ui.value.copy(items = items)
         // Truncate the failed turn from the model history: everything after the last user
         // message belongs to it, and orphaned tool messages would break the next request.
-        val lastUserIndex = history.indexOfLast { it.role == Role.User && it.content == text }
+        // Matching by role (not content) also works when attachment text was appended to it.
+        val lastUserIndex = history.indexOfLast { it.role == Role.User }
         if (lastUserIndex >= 0) {
             while (history.size > lastUserIndex) history.removeAt(history.lastIndex)
         }
-        // The user bubble is already in the transcript; do not duplicate it.
-        send(text, echoUser = false, attachments = lastUserAttachments)
+        // The user bubble is already in the transcript; do not duplicate it. The pending
+        // attachments are still queued after a failed turn, so they are re-sent as well.
+        send(text, echoUser = false)
     }
 
     /**
@@ -351,7 +356,7 @@ class ChatViewModel(
      * After a successful send the pending list is cleared; the stored files stay because the
      * session metadata references them.
      */
-    fun send(text: String, echoUser: Boolean = true, attachments: List<MessageAttachment>? = null) {
+    fun send(text: String, echoUser: Boolean = true) {
         val pending = _pendingAttachments.value
         if ((text.isBlank() && pending.isEmpty()) || _ui.value.running) return
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY)
@@ -374,18 +379,17 @@ class ChatViewModel(
                 }
             }
         }
-        val binary = (attachments ?: pending.mapNotNull { ref ->
+        val binary = pending.mapNotNull { ref ->
             if (ref.isImageAttachment()) {
                 container.attachmentStore.readBytes(ref)?.let { MessageAttachment(ref.mimeType, it, ref.fileName) }
             } else {
                 null
             }
-        })
+        }
         container.logger.i("Chat", "send session=$sessionId chars=${content.length} model=${_selectedModel.value} attachments=${pending.size}")
         val userMessage = ChatMessage(Role.User, content, attachments = binary)
         history.add(userMessage)
         lastUserText = text
-        lastUserAttachments = binary
         if (echoUser) appendItem(ChatItem.User(text, pending))
         _ui.value = _ui.value.copy(running = true, streaming = "", notConfigured = false)
         persist(sessionId, userMessage)
@@ -524,7 +528,7 @@ class ChatViewModel(
                 runCatching { container.sessionStore.touchSession(sessionId, titleOf(text), _selectedModel.value) }
                 runCatching { container.sessionStore.trim(sessionId) }
                 // The files stay in the store: the persisted user message references them.
-                if (attachments == null) _pendingAttachments.value = emptyList()
+                _pendingAttachments.value = emptyList()
             }
             openClients.forEach { runCatching { it.close() } }
             _ui.value = _ui.value.copy(running = false, streaming = "")

@@ -1,5 +1,8 @@
 package ir.shopmanager.feature.chat
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +67,14 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     LaunchedEffect(settings) { vm.onSettingsChanged(settings) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val selectedModel by vm.selectedModel.collectAsStateWithLifecycle()
+    val pendingAttachments by vm.pendingAttachments.collectAsStateWithLifecycle()
+    // "عکس" opens the gallery/document provider filtered to images; "فایل" accepts any file.
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) vm.addAttachment(uri)
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) vm.addAttachment(uri)
+    }
     var input by rememberSaveable { mutableStateOf("") }
     var historyOpen by rememberSaveable { mutableStateOf(false) }
     var modelMenuOpen by rememberSaveable { mutableStateOf(false) }
@@ -118,7 +129,16 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                             )
                         }
                     }
-                    itemsIndexed(ui.items) { _, item -> ChatItemRow(item, onRetry = vm::retry) }
+                    itemsIndexed(ui.items) { _, item ->
+                        // MessageBubble lives in ChatComponents; attachment previews are stacked
+                        // right under the user bubble from here so this file stays the only owner.
+                        Column {
+                            ChatItemRow(item, onRetry = vm::retry)
+                            if (item is ChatItem.User) {
+                                AttachmentBubble(items = item.attachments, modifier = Modifier.padding(top = 4.dp))
+                            }
+                        }
+                    }
                     if (thinking) {
                         item {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -186,6 +206,12 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                         }
                     },
                 )
+                AttachmentPickerBar(
+                    onPickImage = { imagePicker.launch("image/*") },
+                    onPickFile = { filePicker.launch(arrayOf("*/*")) },
+                    enabled = !ui.running,
+                )
+                AttachmentChips(items = pendingAttachments, onRemove = vm::removeAttachment)
                 ChatComposer(
                     value = input,
                     onValueChange = { input = it },
