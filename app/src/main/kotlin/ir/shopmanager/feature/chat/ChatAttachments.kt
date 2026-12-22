@@ -41,29 +41,34 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ir.shopmanager.core.common.toPersianDigits
+import ir.shopmanager.agent.session.StoredAttachment
+import ir.shopmanager.data.local.AttachmentPolicy
 import ir.shopmanager.data.local.AttachmentRef
 
 /** Longest side of an image thumbnail shown inside a bubble. */
 private const val THUMBNAIL_MAX_DP = 160
 
-/**
- * True when the attachment should travel as binary image content instead of inline text.
- * The MIME type is authoritative; the store's [AttachmentRef.kind] is only a fallback because
- * older references may lack a MIME type.
- */
-internal fun AttachmentRef.isImageAttachment(): Boolean =
-    mimeType.startsWith("image/", ignoreCase = true) ||
-        (mimeType.isBlank() && kind.toString().contains("image", ignoreCase = true))
+/** True when the attachment is an image and travels as binary content instead of text. */
+internal fun AttachmentRef.isImageAttachment(): Boolean = kind == AttachmentRef.Kind.Image
 
 /**
- * True when the attachment is readable as text (plain text, JSON, ...). Anything that is neither
- * text nor an image is sent by name only, so binary files are never pasted into the prompt.
+ * True when the attachment is readable as text. Anything that is neither text nor an image is
+ * sent by name only, so binary files are never pasted into the prompt.
  */
-internal fun AttachmentRef.isTextAttachment(): Boolean =
-    !isImageAttachment() &&
-        (mimeType.startsWith("text/", ignoreCase = true) ||
-            mimeType.equals("application/json", ignoreCase = true) ||
-            (mimeType.isBlank() && kind.toString().contains("text", ignoreCase = true)))
+internal fun AttachmentRef.isTextAttachment(): Boolean = kind == AttachmentRef.Kind.Text
+
+/**
+ * Rebuilds a display-only ref from the metadata persisted with a message. The kind is derived
+ * from the MIME type exactly like the store does, so reopened sessions show the same chips.
+ */
+internal fun StoredAttachment.toAttachmentRef(): AttachmentRef = AttachmentRef(
+    id = id,
+    fileName = fileName,
+    mimeType = mimeType,
+    sizeBytes = sizeBytes,
+    localPath = localPath,
+    kind = AttachmentPolicy.kindOf(mimeType),
+)
 
 /**
  * Pending attachments above the composer: one small card per file with a type icon, the
@@ -253,9 +258,16 @@ private fun decodeThumbnail(path: String, maxPx: Int): Bitmap? = runCatching {
 private fun attachmentIcon(ref: AttachmentRef): ImageVector =
     if (isImageAttachment(ref)) Icons.Filled.Image else Icons.Filled.Description
 
-/** «۱٫۲ مگابایت»-style size label for attachment cards. */
+/** «۱۲ کیلوبایت»-style size label for attachment cards. */
 internal fun formatFileSize(bytes: Long): String = when {
     bytes < 1024 -> "${bytes.toPersianDigits()} بایت"
     bytes < 1024 * 1024 -> "${(bytes / 1024).toPersianDigits()} کیلوبایت"
-    else -> "${(bytes / (1024 * 1024)).toPersianDigits()} مگابایت"
+    else -> {
+        // One decimal for megabytes, with a Persian decimal separator and digits.
+        val tenths = bytes / (1024 * 1024 / 10)
+        val whole = tenths / 10
+        val fraction = tenths % 10
+        val number = if (fraction == 0L) "$whole" else "$whole٫$fraction"
+        number.map { c -> if (c in '0'..'9') '۰' + (c - '0') else c }.joinToString("") + " مگابایت"
+    }
 }

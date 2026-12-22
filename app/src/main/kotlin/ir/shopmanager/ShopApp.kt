@@ -5,6 +5,7 @@ import androidx.room.Room
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.ProviderProfileRepository
+import ir.shopmanager.data.local.AttachmentStore
 import ir.shopmanager.data.local.SettingsRepository
 import ir.shopmanager.data.local.ShopDatabase
 import ir.shopmanager.data.secure.SecretStore
@@ -47,7 +48,12 @@ class AppContainer(private val context: Context) {
     val secretStore = SecretStore(context)
     val settingsRepository = SettingsRepository(context)
     val database: ShopDatabase = Room.databaseBuilder(context, ShopDatabase::class.java, "shop.db")
-        .addMigrations(ShopDatabase.MIGRATION_1_2, ShopDatabase.MIGRATION_2_3, ShopDatabase.MIGRATION_3_4)
+        .addMigrations(
+            ShopDatabase.MIGRATION_1_2,
+            ShopDatabase.MIGRATION_2_3,
+            ShopDatabase.MIGRATION_3_4,
+            ShopDatabase.MIGRATION_4_5,
+        )
         .fallbackToDestructiveMigration()
         .build()
 
@@ -108,8 +114,17 @@ class AppContainer(private val context: Context) {
         SkillCatalog(FileSkillStorage(workspaceDir(context)))
     }
 
-    /** Durable agent history backed by Room. */
-    val sessionStore: SessionStore by lazy { SessionStore(database.agentDao()) }
+    /** Chat attachments live in app-private storage, never in the DB. */
+    val attachmentStore: AttachmentStore by lazy {
+        AttachmentStore(java.io.File(context.noBackupFilesDir, "attachments"))
+    }
+
+    /** Durable agent history backed by Room; stored attachments resolve back to their files. */
+    val sessionStore: SessionStore by lazy {
+        SessionStore(database.agentDao()) { id ->
+            attachmentStore.list().firstOrNull { it.id == id }?.localPath
+        }
+    }
 
     /** Private workspace the terminal/workspace tools are confined to. */
     fun workspaceDir(context: android.content.Context): java.io.File =
