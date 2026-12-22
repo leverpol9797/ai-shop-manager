@@ -24,12 +24,14 @@ class SelfToolsTest {
         toolNames = listOf(
             "products.search",
             "orders.recent",
-            "terminal.exec",
-            "workspace.read",
-            "web.fetch",
+            "shell",
+            "read",
+            "webfetch",
             "json.query",
             "mcp_1__x",
         ),
+        runtimeEngine = "kmp",
+        providerBaseUrl = "https://api.openai.com/v1",
     )
 
     private fun tools(environment: AppEnvironment = env): Map<String, AgentTool> =
@@ -52,6 +54,29 @@ class SelfToolsTest {
         val report = describeFa(env.copy(storeConfigured = false, providerConfigured = false))
 
         assertTrue(report.contains("تنظیم نشده"))
+    }
+
+    @Test
+    fun `describeFa reports the runtime engine and provider endpoint`() {
+        val report = describeFa(env)
+
+        assertTrue(report.contains("موتور اجرا: KMP Agent Runtime"))
+        assertTrue(report.contains("https://api.openai.com/v1"))
+    }
+
+    @Test
+    fun `describeFa shows the local harness engine and unknown engines verbatim`() {
+        assertTrue(describeFa(env.copy(runtimeEngine = "local")).contains("موتور اجرا: Harness محلی"))
+        assertTrue(describeFa(env.copy(runtimeEngine = "future-engine")).contains("موتور اجرا: future-engine"))
+        assertTrue(describeFa(env.copy(runtimeEngine = "")).contains("موتور اجرا: نامشخص"))
+    }
+
+    @Test
+    fun `provider endpoint adds https for a bare host and marks an empty one unknown`() {
+        assertEquals("https://example.com/v1", providerEndpointFa(" example.com/v1 "))
+        assertEquals("http://127.0.0.1:8080/v1", providerEndpointFa("http://127.0.0.1:8080/v1"))
+        // Empty means "not supplied by the caller", not "the user configured nothing".
+        assertEquals("نامشخص", providerEndpointFa("   "))
     }
 
     @Test
@@ -79,7 +104,7 @@ class SelfToolsTest {
 
     @Test
     fun `capabilities marks absent families with a cross`() = runTest {
-        val onlyTerminal = env.copy(toolNames = listOf("terminal.exec"))
+        val onlyTerminal = env.copy(toolNames = listOf("shell"))
         val result = tools(onlyTerminal).getValue("self.capabilities").execute(JsonObject(emptyMap()))
 
         assertTrue(result.content.contains("[✓] ترمینال"))
@@ -91,9 +116,62 @@ class SelfToolsTest {
     fun `familyOf recognizes mcp namespaces and unknown tools`() {
         assertEquals(ToolFamily.Mcp, familyOf("mcp_1__x"))
         assertEquals(ToolFamily.Mcp, familyOf("shop-server__get_product"))
-        assertEquals(ToolFamily.Terminal, familyOf("terminal.exec"))
+        assertEquals(ToolFamily.Terminal, familyOf("shell"))
         assertEquals(ToolFamily.Store, familyOf("products.search"))
-        assertEquals(null, familyOf("general.calculate"))
+        assertEquals(ToolFamily.General, familyOf("general.calculate"))
+        assertEquals(null, familyOf("demo.high_risk_action"))
+    }
+
+    @Test
+    fun `familyOf maps developer file memory skill general and audit prefixes`() {
+        // dev.* (workspace patches) and project.* (build/test) are developer work, not plain files.
+        // The OpenCode-style names map exactly; the unchanged tools keep their old prefixes.
+        assertEquals(ToolFamily.Developer, familyOf("glob"))
+        assertEquals(ToolFamily.Developer, familyOf("grep"))
+        assertEquals(ToolFamily.Developer, familyOf("dev.read"))
+        assertEquals(ToolFamily.Developer, familyOf("dev.apply_patch"))
+        assertEquals(ToolFamily.Developer, familyOf("project.build"))
+        assertEquals(ToolFamily.Developer, familyOf("project.test"))
+        assertEquals(ToolFamily.Files, familyOf("read"))
+        assertEquals(ToolFamily.Files, familyOf("write"))
+        assertEquals(ToolFamily.Files, familyOf("workspace.list"))
+        assertEquals(ToolFamily.Files, familyOf("file.read"))
+        assertEquals(ToolFamily.Memory, familyOf("memory.save"))
+        assertEquals(ToolFamily.Memory, familyOf("memory.read"))
+        assertEquals(ToolFamily.Skills, familyOf("skill.list"))
+        assertEquals(ToolFamily.Skills, familyOf("skill.load"))
+        assertEquals(ToolFamily.General, familyOf("general.current_time"))
+        assertEquals(ToolFamily.Audit, familyOf("audit.recent"))
+        assertEquals(null, familyOf("demo.high_risk_action"))
+    }
+
+    @Test
+    fun `capabilities reports developer and memory families truthfully`() = runTest {
+        val developer = env.copy(
+            toolNames = listOf("glob", "project.build", "memory.save", "skill.load", "general.calculate", "audit.recent"),
+        )
+        val text = tools(developer).getValue("self.capabilities").execute(JsonObject(emptyMap())).content
+
+        assertTrue(text.contains("[✓] توسعه"))
+        assertTrue(text.contains("[✓] حافظه"))
+        assertTrue(text.contains("[✓] مهارت"))
+        assertTrue(text.contains("[✓] عمومی"))
+        assertTrue(text.contains("[✓] گزارش رویدادها"))
+        // The developer family is no longer silently folded into files.
+        assertTrue(text.contains("[✗] فایل"))
+        assertTrue(text.contains("[✗] ترمینال"))
+        // One family line per tool: the checklist counts them.
+        assertTrue(text.contains("[✓] توسعه (2 ابزار)"))
+    }
+
+    @Test
+    fun `terminalAvailable follows the real tool list not the setting`() {
+        assertTrue(terminalAvailable(listOf("shell", "read")))
+        assertFalse(terminalAvailable(listOf("glob", "read", "self.capabilities")))
+        assertFalse(terminalAvailable(emptyList()))
+        // The report then shows the derived value, so it agrees with the tools.
+        val noTerminal = env.copy(terminalEnabled = terminalAvailable(listOf("glob")))
+        assertTrue(describeFa(noTerminal).contains("ترمینال: غیرفعال"))
     }
 
     @Test

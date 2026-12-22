@@ -62,6 +62,11 @@ import kotlinx.serialization.json.jsonObject
  *   `deny(reason)`. The port has no approval handle, so the UI can attach an [ApprovalGate] through
  *   [approvalGate]; without one every approval is denied with a Persian message (never auto-approved).
  *
+ * The messages the runtime produces (the assistant reply and each tool call/result) are reported
+ * back as [TurnUpdate.MessageProduced], because the runtime keeps its own durable history and the
+ * caller's [TurnRequest.history] is never extended. [runTurn] does not emit [TurnUpdate.Completed]
+ * for a failed or interrupted turn.
+ *
  * Every failure is reported to the [TurnSink] as a Persian [TurnUpdate.Failed]; [runTurn] only
  * rethrows coroutine cancellation.
  */
@@ -301,6 +306,9 @@ class KmpAgentRuntime(
         var finalText: String? = null
         var failed = false
         val handledApprovals = mutableSetOf<String>()
+        // Tool call ids already reported as messages; the runtime should complete each item once,
+        // but persisting a call twice would duplicate it in the stored history.
+        val reportedCalls = mutableSetOf<String>()
         handle.events.collect { event ->
             when (event) {
                 is TurnEvent.ItemDelta -> {
@@ -314,6 +322,22 @@ class KmpAgentRuntime(
                 is TurnEvent.ItemCompleted -> when (val item = event.item) {
                     is SessionItem.ToolCall -> {
                         val output = item.output.orEmpty()
+                        val callId = item.id.value
+                        if (reportedCalls.add(callId)) {
+                            // The runtime streams the call and its result as separate items; the
+                            // assistant call is persisted right before the tool result it answers.
+                            sink.emit(
+                                TurnUpdate.MessageProduced(
+                                    ChatMessage(
+                                        Role.Assistant,
+                                        toolCalls = listOf(
+                                            ir.shopmanager.agent.ToolCall(callId, item.tool, item.arguments),
+                                        ),
+                                    ),
+                                ),
+                            )
+                            sink.emit(TurnUpdate.MessageProduced(ChatMessage(Role.Tool, output, toolCallId = callId)))
+                        }
                         sink.emit(
                             TurnUpdate.ToolFinished(
                                 name = item.tool,
@@ -341,10 +365,13 @@ class KmpAgentRuntime(
                 is TurnEvent.TurnStarted, is TurnEvent.OutputInvalidated, is TurnEvent.UsageUpdated -> Unit
             }
         }
-        if (!failed) {
-            val text = finalText ?: streamed.toString()
-            sink.emit(TurnUpdate.Completed(text))
+        val text = finalText ?: streamed.toString()
+        // Reported even after a failure: the partial reply is already visible in the transcript
+        // and must survive a session switch. An empty reply is not persisted.
+        if (text.isNotBlank()) {
+            sink.emit(TurnUpdate.MessageProduced(ChatMessage(Role.Assistant, text)))
         }
+        if (!failed) sink.emit(TurnUpdate.Completed(text))
     }
 
     private suspend fun handleItem(

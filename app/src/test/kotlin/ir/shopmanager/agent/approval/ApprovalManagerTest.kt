@@ -16,7 +16,7 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class ApprovalManagerTest {
 
-    private fun request(name: String = "terminal.exec", hash: String = "h1") =
+    private fun request(name: String = "shell", hash: String = "h1") =
         PendingApproval(name, "command=ls", RiskLevel.High, hash)
 
     @Test
@@ -24,7 +24,7 @@ class ApprovalManagerTest {
         val manager = ApprovalManager()
         val waiter = async { manager.request(request()) }
         runCurrent()
-        assertEquals("terminal.exec", manager.current.value?.toolName)
+        assertEquals("shell", manager.current.value?.toolName)
         manager.resolve(ApprovalDecision.ApproveOnce)
         runCurrent()
         assertEquals(ApprovalDecision.ApproveOnce, waiter.await())
@@ -89,7 +89,7 @@ class ApprovalManagerTest {
         // Regression for awaiting inside mutex.withLock: the resolver needs the same lock.
         val waiter = async { withTimeout(5_000) { manager.request(request()) } }
         runCurrent()
-        assertEquals("terminal.exec", manager.current.value?.toolName)
+        assertEquals("shell", manager.current.value?.toolName)
         manager.resolve(ApprovalDecision.ApproveOnce)
         runCurrent()
         assertEquals(ApprovalDecision.ApproveOnce, waiter.await())

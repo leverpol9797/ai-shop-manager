@@ -9,6 +9,8 @@ import ir.shopmanager.agent.shell.WorkspaceTools
 import ir.shopmanager.agent.dev.DevTools
 import ir.shopmanager.agent.dev.DeveloperWorkspace
 import ir.shopmanager.agent.profile.AgentProfile
+import ir.shopmanager.agent.registry.RegisteredTool
+import ir.shopmanager.agent.registry.ToolRegistry
 import ir.shopmanager.agent.shop.OrderTools
 import ir.shopmanager.agent.self.AppEnvironment
 import ir.shopmanager.agent.self.MemoryStore
@@ -17,8 +19,12 @@ import ir.shopmanager.agent.self.SelfTools
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.skill.SkillTools
 import ir.shopmanager.agent.shop.WooWriteTools
+import ir.shopmanager.core.common.JalaliDate
 import ir.shopmanager.core.common.Outcome
+import ir.shopmanager.data.local.AuditEntry
 import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.putJsonArray
@@ -142,8 +148,24 @@ class DemoHighRiskTool : AgentTool {
 
 fun List<AgentTool>.toSpecs(): List<ToolSpec> = map { ToolSpec(it.name, it.description, it.parameters) }
 
+/**
+ * Compact Persian report of audit rows, newest first.
+ *
+ * An empty table is a normal state (nothing has been executed yet), so it gets an explicit
+ * message instead of an empty string. Only metadata the audit table already stores is shown;
+ * arguments were summarized when the row was written, so no secret is re-read here.
+ */
+fun formatAuditEntries(entries: List<AuditEntry>): String {
+    if (entries.isEmpty()) return "هنوز رویدادی ثبت نشده است."
+    return entries.joinToString("\n") { entry ->
+        val date = JalaliDate.fromInstant(Instant.fromEpochMilliseconds(entry.timestamp))
+        val tool = entry.toolName ?: entry.action
+        "- $date | $tool | ${entry.resultStatus} | ریسک: ${entry.riskLevel} | تأیید: ${entry.approval} | ${entry.argsSummary}"
+    }
+}
+
 /** Tools that do not need the store, so the agent stays useful before the site is configured. */
-class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
+class GeneralTools(private val auditReader: (suspend () -> List<AuditEntry>)? = null) {
     fun all(): List<AgentTool> = listOf(CurrentTimeTool(), CalculatorTool(), auditReader?.let { AuditTool(it) } ?: AuditPlaceholderTool())
 
     private class CurrentTimeTool : AgentTool {
@@ -178,12 +200,19 @@ class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
         }
     }
 
-    private class AuditTool(private val reader: suspend () -> String) : AgentTool {
+    private class AuditTool(private val reader: suspend () -> List<AuditEntry>) : AgentTool {
         override val name = "audit.recent"
         override val description = "آخرین رویدادهای ثبت‌شده در گزارش داخلی اپ. فقط خواندن."
         override val risk = RiskLevel.Low
         override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
-        override suspend fun execute(args: JsonObject): ToolResult = ToolResult(reader())
+
+        override suspend fun execute(args: JsonObject): ToolResult = try {
+            ToolResult(formatAuditEntries(reader()))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult("خواندن گزارش رویدادها با خطا متوقف شد: ${e.message ?: "خطای ناشناخته"}", true)
+        }
     }
 
     private class AuditPlaceholderTool : AgentTool {
@@ -196,8 +225,36 @@ class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
 }
 
 /**
+ * Adapter that exposes a [ToolRegistry] entry as an [AgentTool] to the agent loop.
+ *
+ * Execution goes back through [ToolRegistry.execute], the registry's documented single entry
+ * point, so hooks, the manifest timeout, the output cap and its Persian error translation keep
+ * applying to extension tools. Name and schema come from the manifest because the manifest is
+ * what the registry enforces.
+ */
+class RegisteredAgentTool(
+    private val registry: ToolRegistry,
+    registered: RegisteredTool,
+) : AgentTool {
+    private val manifest = registered.manifest
+
+    override val name: String = manifest.id
+    override val description: String = manifest.description
+    override val risk: RiskLevel = manifest.risk
+    override val parameters: JsonObject = manifest.inputSchema
+
+    override suspend fun execute(args: JsonObject): ToolResult = registry.execute(manifest.id, args)
+}
+
+/** How many audit rows the `audit.recent` tool shows; the audit page shows its own page size. */
+private const val AUDIT_TOOL_LIMIT = 20
+
+/**
  * Assembles the tool set for one agent run. Store tools need a configured store;
  * terminal/workspace tools stay off unless the user enabled them in settings.
+ *
+ * [toolRegistry] is the app-wide registry where plugins register their tools; when passed,
+ * every registered tool becomes available under its manifest id (subject to [profile]).
  */
 fun buildAgentTools(
     container: AppContainer,
@@ -210,6 +267,7 @@ fun buildAgentTools(
     skillCatalog: SkillCatalog? = null,
     memoryDir: File? = null,
     environment: AppEnvironment? = null,
+    toolRegistry: ToolRegistry? = container.toolRegistry,
 ): List<AgentTool> {
     val tools = mutableListOf<AgentTool>()
     container.wooStore(storeUrl)?.let { store ->
@@ -217,7 +275,9 @@ fun buildAgentTools(
         tools += OrderTools(store, currency).all()
         container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency).all() }
     }
-    tools += GeneralTools().all()
+    // The audit trail lives in the local Room table, not in the store: read it even when no
+    // store is configured, and let the tool report an empty table as such.
+    tools += GeneralTools(auditReader = { container.database.auditDao().recent(AUDIT_TOOL_LIMIT).first() }).all()
     tools += JsonTool()
     tools += HttpFetchTool(logger = container.logger)
     if (profile == AgentProfile.Developer) {
@@ -233,6 +293,9 @@ fun buildAgentTools(
         tools += SelfTools { env }.all()
     }
     memoryDir?.let { dir -> tools += MemoryTools(MemoryStore(dir)).all() }
+    // Plugin tools live in the central registry (registered by enabled extensions); expose them
+    // to the agent through the same path as caller-supplied tools.
+    toolRegistry?.let { registry -> registry.list().forEach { tools += RegisteredAgentTool(registry, it) } }
     tools += extraTools
     // Keeps the approval path exercised in development builds; removed once real writes are tested.
     if (profile == AgentProfile.Developer) tools += DemoHighRiskTool()

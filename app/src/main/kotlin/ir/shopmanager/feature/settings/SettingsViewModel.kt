@@ -82,6 +82,25 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
         _ui.value = _ui.value.block().copy(saved = false)
     }
 
+    /**
+     * Selects the assistant profile and persists it immediately (same behaviour as the
+     * permissions screen), so the next agent turn uses it without pressing «ذخیره».
+     *
+     * Only this field is written: persisting the whole form here would also save half-typed
+     * store or provider values. The «ذخیره» button keeps saving every field and its `saved`
+     * feedback is left untouched (a tap clears it like any other edit).
+     */
+    fun setAgentProfile(id: String) {
+        _ui.value = _ui.value.copy(agentProfile = id, saved = false)
+        viewModelScope.launch { container.settingsRepository.setAgentProfile(id) }
+    }
+
+    /** Toggles the terminal/workspace tools and persists the switch immediately, like [setAgentProfile]. */
+    fun setTerminalEnabled(enabled: Boolean) {
+        _ui.value = _ui.value.copy(terminalEnabled = enabled, saved = false)
+        viewModelScope.launch { container.settingsRepository.setTerminalEnabled(enabled) }
+    }
+
     /** Keeps the chat/agent settings in the VM in sync with what the user typed, without a save round-trip. */
     fun currentSettings(initial: ShopSettings): ShopSettings {
         val u = _ui.value

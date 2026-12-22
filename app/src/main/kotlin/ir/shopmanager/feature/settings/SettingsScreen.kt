@@ -96,24 +96,6 @@ fun SettingsScreen(
                 singleLine = true,
             )
         }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = vm::save) { Text(if (ui.saved) "ذخیره شد ✓" else "ذخیره") }
-                OutlinedButton(onClick = vm::testConnectionWithForm, enabled = !ui.testing) {
-                    Text(if (ui.testing) "در حال تست…" else "تست اتصال")
-                }
-            }
-        }
-        ui.testMessage?.let { msg ->
-            item {
-                Text(
-                    msg,
-                    color = if (ui.testOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-        }
-
         item { HorizontalDivider() }
         item { SectionTitle("سرویس مدل (OpenAI-compatible)") }
         item {
@@ -236,7 +218,7 @@ fun SettingsScreen(
                 listOf("consumer" to "مصرف‌کننده", "developer" to "توسعه‌دهنده").forEach { (code, label) ->
                     FilterChip(
                         selected = ui.agentProfile == code,
-                        onClick = { vm.update { copy(agentProfile = code) } },
+                        onClick = { vm.setAgentProfile(code) },
                         label = { Text(label) },
                     )
                 }
@@ -244,7 +226,7 @@ fun SettingsScreen(
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = ui.terminalEnabled, onCheckedChange = { v -> vm.update { copy(terminalEnabled = v) } })
+                Switch(checked = ui.terminalEnabled, onCheckedChange = vm::setTerminalEnabled)
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text("ابزار ترمینال و فایل برای دستیار")
@@ -349,6 +331,24 @@ fun SettingsScreen(
                     )
                     Text(entry.argsSummary, style = MaterialTheme.typography.labelSmall)
                 }
+            }
+        }
+
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = vm::save) { Text(if (ui.saved) "ذخیره شد ✓" else "ذخیره") }
+                OutlinedButton(onClick = vm::testConnectionWithForm, enabled = !ui.testing) {
+                    Text(if (ui.testing) "در حال تست…" else "تست اتصال")
+                }
+            }
+        }
+        ui.testMessage?.let { msg ->
+            item {
+                Text(
+                    msg,
+                    color = if (ui.testOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
         }
     }

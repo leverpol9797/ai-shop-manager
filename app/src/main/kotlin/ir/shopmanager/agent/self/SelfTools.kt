@@ -31,7 +31,7 @@ class SelfTools(private val envProvider: () -> AppEnvironment) {
 
     private inner class CapabilitiesTool : AgentTool {
         override val name = "self.capabilities"
-        override val description = "فهرست خانواده‌های ابزار در دسترس (فروشگاه، سفارش، ترمینال، فایل، وب، JSON، MCP) به صورت چک‌لیست فارسی. فقط خواندن."
+        override val description = "فهرست خانواده‌های ابزار در دسترس (فروشگاه، سفارش، ترمینال، فایل، توسعه، مهارت، حافظه، وب، JSON، عمومی، گزارش رویدادها، MCP) به صورت چک‌لیست فارسی. فقط خواندن."
         override val risk = RiskLevel.Low
         override val parameters: JsonObject = noParams
 

@@ -41,12 +41,12 @@ class DevToolsTest {
         assertFalse(read.isError)
         assertTrue(read.content.contains("سلام دنیا"))
 
-        val list = tools.getValue("dev.list").execute(obj())
+        val list = tools.getValue("glob").execute(obj())
         assertFalse(list.isError)
         assertTrue(list.content.contains("docs/notes.txt"))
         assertTrue(list.content.contains("src/Main.kt"))
 
-        val search = tools.getValue("dev.search").execute(obj("query" to "SECOND"))
+        val search = tools.getValue("grep").execute(obj("query" to "SECOND"))
         assertFalse(search.isError)
         assertTrue(search.content.contains("docs/notes.txt:2:"))
     }
@@ -58,7 +58,7 @@ class DevToolsTest {
         file(root, "text.txt", "needle here\n")
         val tools = tools(DeveloperWorkspace(root))
 
-        val result = tools.getValue("dev.search").execute(obj("query" to "needle"))
+        val result = tools.getValue("grep").execute(obj("query" to "needle"))
 
         assertFalse(result.isError)
         assertTrue(result.content.contains("text.txt:1:"))
@@ -156,9 +156,9 @@ class DevToolsTest {
     fun `tool risk levels match the diff-before-apply flow`() {
         val tools = tools(workspace())
 
-        assertEquals(RiskLevel.Low, tools.getValue("dev.list").risk)
+        assertEquals(RiskLevel.Low, tools.getValue("glob").risk)
         assertEquals(RiskLevel.Low, tools.getValue("dev.read").risk)
-        assertEquals(RiskLevel.Low, tools.getValue("dev.search").risk)
+        assertEquals(RiskLevel.Low, tools.getValue("grep").risk)
         assertEquals(RiskLevel.Medium, tools.getValue("dev.preview_patch").risk)
         assertEquals(RiskLevel.High, tools.getValue("dev.apply_patch").risk)
         assertEquals(5, tools.size)

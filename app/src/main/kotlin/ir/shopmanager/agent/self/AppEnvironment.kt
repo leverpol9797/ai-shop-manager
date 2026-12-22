@@ -19,6 +19,13 @@ data class AppEnvironment(
     val mcpServerCount: Int,
     val terminalEnabled: Boolean,
     val toolNames: List<String>,
+    /** Engine id selected in settings (`kmp` or `local`), see [runtimeEngineLabelFa]. */
+    val runtimeEngine: String = "",
+    /**
+     * Base URL of the model service from settings. It is the user's own endpoint, not a secret:
+     * API keys live in the Keystore and must never be added to this snapshot.
+     */
+    val providerBaseUrl: String = "",
 )
 
 /** One tool family the agent can recognize from tool-name prefixes. */
@@ -27,18 +34,38 @@ internal enum class ToolFamily(val labelFa: String) {
     Orders("سفارش"),
     Terminal("ترمینال"),
     Files("فایل"),
+    Developer("توسعه"),
+    Skills("مهارت"),
+    Memory("حافظه"),
     Web("وب"),
     Json("JSON"),
+    General("عمومی"),
+    Audit("گزارش رویدادها"),
     Mcp("MCP"),
 }
 
-/** Maps one tool name to its family; MCP tools are namespaced as `<server>__<tool>`. */
+/**
+ * Maps one tool name to its family; MCP tools are namespaced as `<server>__<tool>`.
+ *
+ * `dev.*` (workspace patches) and `project.*` (build/test) are grouped as [ToolFamily.Developer]
+ * because both are developer-profile work, not plain file access. The OpenCode-style names
+ * (`shell`, `webfetch`, `read`, `write`, `grep`, `glob`) are matched exactly and the old prefixes
+ * are kept for the tools that did not rename. Unknown prefixes stay unmapped (`null`) instead of
+ * being guessed into a family.
+ */
 internal fun familyOf(toolName: String): ToolFamily? = when {
     toolName.contains("__") || toolName.startsWith("mcp") -> ToolFamily.Mcp
-    toolName.startsWith("terminal.") -> ToolFamily.Terminal
+    toolName == "shell" || toolName.startsWith("terminal.") -> ToolFamily.Terminal
+    toolName == "read" || toolName == "write" -> ToolFamily.Files
     toolName.startsWith("workspace.") || toolName.startsWith("file.") -> ToolFamily.Files
-    toolName.startsWith("web.") -> ToolFamily.Web
+    toolName == "grep" || toolName == "glob" -> ToolFamily.Developer
+    toolName.startsWith("dev.") || toolName.startsWith("project.") -> ToolFamily.Developer
+    toolName.startsWith("skill.") -> ToolFamily.Skills
+    toolName.startsWith("memory.") -> ToolFamily.Memory
+    toolName == "webfetch" || toolName.startsWith("web.") -> ToolFamily.Web
     toolName.startsWith("json.") -> ToolFamily.Json
+    toolName.startsWith("general.") -> ToolFamily.General
+    toolName.startsWith("audit.") -> ToolFamily.Audit
     toolName.startsWith("orders.") -> ToolFamily.Orders
     toolName.startsWith("products.") || toolName.startsWith("inventory.") || toolName.startsWith("shop.") -> ToolFamily.Store
     else -> null
@@ -47,6 +74,41 @@ internal fun familyOf(toolName: String): ToolFamily? = when {
 /** Families present in [toolNames], in declaration order when iterated through [ToolFamily.entries]. */
 internal fun availableFamilies(toolNames: List<String>): Set<ToolFamily> =
     toolNames.mapNotNull(::familyOf).toSet()
+
+/**
+ * Whether the assembled tool list really contains terminal access.
+ *
+ * The self-report derives the terminal flag from this, not from the raw setting, so it can never
+ * claim a terminal the profile filtered out (or hide one that is there).
+ */
+fun terminalAvailable(toolNames: List<String>): Boolean =
+    toolNames.any { it == "shell" || it.startsWith("terminal.") }
+
+/**
+ * Persian label for the runtime engine id stored in settings.
+ *
+ * Unknown ids are shown verbatim instead of being hidden, so a typo or an engine added later
+ * is visible in the report rather than silently reported as the default.
+ */
+internal fun runtimeEngineLabelFa(engineId: String): String = when (engineId.trim()) {
+    "" -> "نامشخص"
+    "kmp" -> "KMP Agent Runtime"
+    "local" -> "Harness محلی"
+    else -> engineId.trim()
+}
+
+/**
+ * The provider endpoint as shown in the report: trimmed, with a scheme added when the user
+ * typed only a host (the provider client does the same).
+ *
+ * An empty value means the caller did not supply it, not that the user configured nothing,
+ * so it is reported as unknown instead of claiming the endpoint is unset.
+ */
+internal fun providerEndpointFa(baseUrl: String): String {
+    val trimmed = baseUrl.trim()
+    if (trimmed.isEmpty()) return "نامشخص"
+    return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+}
 
 /** Compact Persian report of the environment: version, device, capabilities and tool count. */
 fun describeFa(env: AppEnvironment): String {
@@ -57,6 +119,7 @@ fun describeFa(env: AppEnvironment): String {
         appendLine("- نسخه: ${env.appVersion} · بسته: ${env.packageName}")
         appendLine("- دستگاه: ${env.deviceModel} · اندروید ${env.androidVersion.toPersianDigits()}")
         appendLine("- زبان/منطقه: ${env.locale}")
+        appendLine("- موتور اجرا: ${runtimeEngineLabelFa(env.runtimeEngine)} · سرویس مدل: ${providerEndpointFa(env.providerBaseUrl)}")
         appendLine("- فروشگاه: ${statusFa(env.storeConfigured, "تنظیم‌شده", "تنظیم نشده")} · ارائه‌دهندهٔ مدل: ${statusFa(env.providerConfigured, "تنظیم‌شده", "تنظیم نشده")}")
         appendLine("- سرورهای MCP: ${env.mcpServerCount.toPersianDigits()} · ترمینال: ${statusFa(env.terminalEnabled, "فعال", "غیرفعال")}")
         appendLine("- قابلیت‌ها: $capabilities")

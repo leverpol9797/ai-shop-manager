@@ -16,6 +16,8 @@ import kotlinx.serialization.json.putJsonObject
  * private to the app; these tools expose no shell and no path outside it. Writes only
  * happen through "dev.apply_patch", which is High risk and must match the hash the user
  * saw in "dev.preview_patch", so the user always confirms a diff before it is applied.
+ *
+ * `glob` and `grep` match OpenCode's tool names.
  */
 class DevTools(private val workspace: DeveloperWorkspace) {
 
@@ -28,7 +30,7 @@ class DevTools(private val workspace: DeveloperWorkspace) {
     )
 
     private class ListTool(private val workspace: DeveloperWorkspace) : AgentTool {
-        override val name = "dev.list"
+        override val name = "glob"
         override val description =
             "فهرست فایل‌های فضای کاری اختصاصی اپ (مسیر نسبی و اندازه). این فضای کاری خصوصی اپ است و هیچ مسیری بیرون آن در دسترس نیست. فقط خواندن."
         override val risk = RiskLevel.Low
@@ -79,7 +81,7 @@ class DevTools(private val workspace: DeveloperWorkspace) {
     }
 
     private class SearchTool(private val workspace: DeveloperWorkspace) : AgentTool {
-        override val name = "dev.search"
+        override val name = "grep"
         override val description =
             "جستجوی متنی (بدون تمایز حروف بزرگ و کوچک) در فایل‌های فضای کاری اختصاصی اپ؛ فایل‌های دودویی و بزرگ‌تر از ۱ مگابایت نادیده گرفته می‌شوند. این فضای کاری خصوصی اپ است و هیچ مسیری بیرون آن در دسترس نیست."
         override val risk = RiskLevel.Low

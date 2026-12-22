@@ -33,6 +33,8 @@ import java.util.concurrent.TimeUnit
  * metadata hosts (unless [allowPrivateHosts] is explicitly enabled for tests), reject credentials
  * embedded in the URL, and re-check the final URL after redirects so a redirect cannot reach a
  * blocked host. Only the method, host and status code are logged; headers and cookies never are.
+ *
+ * The name `webfetch` matches OpenCode's tool name.
  */
 class HttpFetchTool(
     private val client: OkHttpClient = OkHttpClient(),
@@ -41,7 +43,7 @@ class HttpFetchTool(
     private val allowPrivateHosts: Boolean = false,
 ) : AgentTool {
 
-    override val name = "web.fetch"
+    override val name = "webfetch"
 
     override val description =
         "واکشی یک صفحهٔ عمومی وب به‌صورت متن (فقط GET، فقط http/https، با محدودیت حجم). " +

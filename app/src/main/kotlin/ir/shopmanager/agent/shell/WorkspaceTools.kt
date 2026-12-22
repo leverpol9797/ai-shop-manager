@@ -17,6 +17,8 @@ import java.io.File
  * File tools scoped to the agent workspace. Every path is resolved with
  * canonical paths and must stay under the workspace root, so symlinks and
  * ".." tricks cannot read or write outside it.
+ *
+ * `read` and `write` match OpenCode's tool names.
  */
 class WorkspaceTools(
     workspaceDir: File,
@@ -94,7 +96,7 @@ class WorkspaceTools(
     private class ReadTool(
         private val owner: WorkspaceTools,
     ) : AgentTool {
-        override val name = "workspace.read"
+        override val name = "read"
         override val description = "خواندن یک فایل متنی UTF-8 از فضای کاری با مسیر نسبی. مسیرهای خارج از فضای کاری و پوشه‌های پنهان مجاز نیستند."
         override val risk = RiskLevel.Low
         override val parameters: JsonObject = buildJsonObject {
@@ -135,7 +137,7 @@ class WorkspaceTools(
     private class WriteTool(
         private val owner: WorkspaceTools,
     ) : AgentTool {
-        override val name = "workspace.write"
+        override val name = "write"
         override val description = "نوشتن یک فایل متنی UTF-8 در فضای کاری؛ فقط داخل فضای کاری، بدون بازنویسی فایل‌های بزرگ. تغییر در فضای کاری."
         override val risk = RiskLevel.Medium
         override val parameters: JsonObject = buildJsonObject {

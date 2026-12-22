@@ -26,6 +26,8 @@ import kotlin.concurrent.thread
  * It is never a shell: the command is a simple binary name, arguments are passed as an
  * array, and [ShellPolicy] rejects anything that could escape or chain commands.
  * The process gets a minimal environment (PATH only) so app secrets never leak to it.
+ *
+ * The name `shell` matches OpenCode's tool name.
  */
 class ShellTool(
     private val workspaceDir: File,
@@ -33,7 +35,7 @@ class ShellTool(
     private val logger: AppLogger? = null,
     private val executableDir: String = "/system/bin",
 ) : AgentTool {
-    override val name = "terminal.exec"
+    override val name = "shell"
 
     override val description =
         "اجرای یک دستور خواندنی مجاز (ls، cat، head، tail، wc، grep، find، stat، du، date، uname، id، pwd، echo، printf) " +

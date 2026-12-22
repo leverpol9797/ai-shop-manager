@@ -45,6 +45,17 @@ sealed interface TurnUpdate {
     data class TextDelta(val text: String) : TurnUpdate
     data class ToolStarted(val name: String, val argsSummary: String) : TurnUpdate
     data class ToolFinished(val name: String, val summary: String, val ok: Boolean, val result: String) : TurnUpdate
+
+    /**
+     * One model-side message the runtime added to the conversation: the assistant reply with its
+     * tool calls, or a tool result answering one.
+     *
+     * The chat screen appends it to its own history so the turn survives a session switch.
+     * Runtimes never mutate the caller's [TurnRequest.history]; this event is the only way the
+     * produced messages travel back. A turn that failed or was interrupted reports the messages it
+     * did produce but no [Completed].
+     */
+    data class MessageProduced(val message: ChatMessage) : TurnUpdate
     data class Failed(val messageFa: String) : TurnUpdate
     data class Completed(val finalText: String) : TurnUpdate
 }
@@ -66,6 +77,13 @@ class LocalHarnessRuntime(
     private val contextBudget = ir.shopmanager.agent.loop.ContextBudget()
     private var stopped = false
 
+    /**
+     * Runs one turn on the local harness.
+     *
+     * The caller's [TurnRequest.history] is left untouched: it is trimmed and extended on a copy
+     * (the chat screen trims its own history before the turn), and every message the loop adds is
+     * reported as [TurnUpdate.MessageProduced] so the caller can persist it.
+     */
     override suspend fun runTurn(request: TurnRequest, sink: TurnSink) {
         stopped = false
         loopGuard.reset()
@@ -73,8 +91,7 @@ class LocalHarnessRuntime(
         if (budgeted.notice != null) {
             logger?.i("Agent", "context trimmed: ${budgeted.notice}")
         }
-        request.history.clear()
-        request.history.addAll(budgeted.messages)
+        val turnHistory = budgeted.messages.toMutableList()
         val executor = ToolExecutor(
             tools = request.tools.associateBy { it.name },
             gate = gate,
@@ -83,9 +100,18 @@ class LocalHarnessRuntime(
         )
         val loop = AgentLoop(provider, executor, request.tools, maxSteps = request.maxSteps)
         val streaming = StringBuilder()
+        var failed = false
+        // Messages already handed to the sink, so a tool event can report the pair exactly once.
+        var producedCount = turnHistory.size
+        suspend fun emitProduced() {
+            while (producedCount < turnHistory.size) {
+                sink.emit(TurnUpdate.MessageProduced(turnHistory[producedCount]))
+                producedCount++
+            }
+        }
         loop.run(
             config = AgentLoop.Config(request.baseUrl, request.apiKey, request.model),
-            history = request.history,
+            history = turnHistory,
             systemPrompt = request.systemPrompt,
             onEvent = { event ->
                 when (event) {
@@ -93,8 +119,11 @@ class LocalHarnessRuntime(
                         streaming.append(event.text)
                         sink.emit(TurnUpdate.TextDelta(event.text))
                     }
-                    is ProviderEvent.Failed -> sink.emit(TurnUpdate.Failed(event.messageFa))
-                    is ProviderEvent.AssistantDone -> Unit
+                    is ProviderEvent.Failed -> {
+                        failed = true
+                        sink.emit(TurnUpdate.Failed(event.messageFa))
+                    }
+                    is ProviderEvent.AssistantDone -> emitProduced()
                 }
             },
             onToolEvent = { tool, summary, ok, result ->
@@ -110,11 +139,14 @@ class LocalHarnessRuntime(
                     }
                     sink.emit(TurnUpdate.ToolStarted(tool, summary))
                 } else {
+                    // The tool result follows its assistant call in the history; report it too.
+                    emitProduced()
                     sink.emit(TurnUpdate.ToolFinished(tool, summary, ok, result))
                 }
             },
         )
-        if (!stopped) sink.emit(TurnUpdate.Completed(streaming.toString()))
+        emitProduced()
+        if (!stopped && !failed) sink.emit(TurnUpdate.Completed(streaming.toString()))
     }
 
     override suspend fun cancel() {

@@ -21,6 +21,7 @@ import ir.shopmanager.agent.approval.ApprovalManager
 import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.self.AppEnvironment
+import ir.shopmanager.agent.self.terminalAvailable
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.runtime.KmpAgentRuntime
@@ -58,6 +59,9 @@ private const val MAX_ATTACHMENT_TEXT_CHARS = 20_000
 
 /** Role value of user rows in the session table (see SessionStore). */
 private const val STORED_ROLE_USER = "user"
+
+/** Names of the self-inspection tools added on top of the base tool set. */
+private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities")
 
 /** Lifecycle of one tool call shown as a card in the transcript. */
 enum class ToolStatus { Running, Ok, Error }
@@ -127,10 +131,19 @@ class ChatViewModel(
     var settings: ShopSettings = initialSettings
         private set
 
-    /** Applies new settings and refetches the model list when the provider endpoint changed. */
+    /** Applies new settings, refetches the model list and the tool badge when they changed. */
     fun onSettingsChanged(newSettings: ShopSettings) {
+        val previous = settings
         settings = newSettings
         if (newSettings.providerBaseUrl != lastModelsBaseUrl) fetchModels()
+        // Profile/terminal changes alter the offered tool set; keeping the badge stale until the
+        // next send would make it disagree with what the agent actually has.
+        if (newSettings.agentProfile != previous.agentProfile ||
+            newSettings.terminalEnabled != previous.terminalEnabled ||
+            newSettings.storeUrl != previous.storeUrl
+        ) {
+            refreshToolCount()
+        }
     }
 
     private val _ui = MutableStateFlow(ChatUi(sessionId = newSessionId()))
@@ -155,6 +168,8 @@ class ChatViewModel(
     private val history = mutableListOf<ChatMessage>()
     private var enabledMcpServers: List<McpServerEntity> = emptyList()
     private var lastModelsBaseUrl: String? = null
+    /** MCP tools of the last turn, reused when only the badge is recomputed (no reconnecting). */
+    private var lastExtraTools: List<AgentTool> = emptyList()
 
     private val systemPrompt = """
         تو دستیار مدیر یک فروشگاه ووکامرس هستی و فارسی و کوتاه پاسخ می‌دهی.
@@ -437,9 +452,12 @@ class ChatViewModel(
         // references them) but leave the composer so they are not sent twice.
         _pendingAttachments.value = emptyList()
         _ui.value = _ui.value.copy(running = true, streaming = "", notConfigured = false)
-        persist(sessionId, userMessage)
 
         runJob = viewModelScope.launch {
+            // The user message is saved by this coroutine, not in a separate one: a detached
+            // insert could land after the full-history replace at the end of the turn and
+            // duplicate the message (or re-create the rows it just wrote).
+            runCatching { container.sessionStore.saveMessage(sessionId, userMessage) }
             val provider = OpenAiCompatibleClient(container.logger)
             val extra = mutableListOf<AgentTool>()
             val openClients = mutableListOf<McpClient>()
@@ -467,40 +485,8 @@ class ChatViewModel(
                         appendItem(ChatItem.Error("MCP ${server.name}: ${init.error.messageFa}"))
                 }
             }
-            val baseToolNames = buildAgentTools(
-                container = container,
-                storeUrl = settings.storeUrl,
-                currency = settings.currency,
-                terminalEnabled = settings.terminalEnabled,
-                workspaceDir = container.workspaceDir(appContext),
-                extraTools = extra,
-                profile = AgentProfile.fromId(settings.agentProfile),
-                skillCatalog = container.skillCatalog,
-                memoryDir = container.workspaceDir(appContext),
-            ).map { it.name }
-            val tools = buildAgentTools(
-                container = container,
-                storeUrl = settings.storeUrl,
-                currency = settings.currency,
-                terminalEnabled = settings.terminalEnabled,
-                workspaceDir = container.workspaceDir(appContext),
-                extraTools = extra,
-                profile = AgentProfile.fromId(settings.agentProfile),
-                skillCatalog = container.skillCatalog,
-                memoryDir = container.workspaceDir(appContext),
-                environment = AppEnvironment(
-                    appVersion = "0.1.0",
-                    packageName = appContext.packageName,
-                    deviceModel = android.os.Build.MODEL ?: "?",
-                    androidVersion = android.os.Build.VERSION.SDK_INT,
-                    locale = java.util.Locale.getDefault().toLanguageTag(),
-                    storeConfigured = settings.storeUrl.isNotBlank(),
-                    providerConfigured = apiKey.isNotBlank(),
-                    mcpServerCount = enabledMcpServers.size,
-                    terminalEnabled = settings.terminalEnabled,
-                    toolNames = baseToolNames + listOf("self.environment", "self.capabilities"),
-                ),
-            )
+            lastExtraTools = extra
+            val tools = buildTools(extra, apiKey)
             _ui.value = _ui.value.copy(activeToolCount = tools.size)
             val executor = ToolExecutor(
                 tools = tools.associateBy { it.name },
@@ -510,7 +496,6 @@ class ChatViewModel(
             )
             // Engine choice: the KMP Agent Runtime is the designated core; the local harness stays
             // as an explicit fallback while the runtime integration is being validated on devices.
-            var failed = false
             val openToolCards = ArrayDeque<Int>()
             val sink = TurnSink { update ->
                 when (update) {
@@ -524,9 +509,13 @@ class ChatViewModel(
                         updateToolCard(index, ChatItem.ToolCall(update.name, update.summary, if (update.ok) ToolStatus.Ok else ToolStatus.Error, update.result))
                     }
                     is TurnUpdate.Failed -> {
-                        failed = true
                         flushStreaming()
                         appendItem(ChatItem.Error(update.messageFa))
+                    }
+                    is TurnUpdate.MessageProduced -> {
+                        // The runtime's messages (assistant reply with tool calls, tool results)
+                        // are the model context of this session; persistFullHistory saves them.
+                        history.add(update.message)
                     }
                     is TurnUpdate.Completed -> Unit
                 }
@@ -564,14 +553,19 @@ class ChatViewModel(
             if (finalText.isNotBlank()) {
                 appendItem(ChatItem.Assistant(finalText))
             }
-            // Saved even after a failed turn: the user's message and whatever the agent produced
-            // must survive a session switch, and the error is visible in the transcript.
-            run {
+            // The transcript may already belong to another session when the user switched while
+            // this turn ran (openSession loads it into history): saving here would overwrite that
+            // session's rows with this turn's history.
+            if (_ui.value.sessionId == sessionId) {
+                // Saved even after a failed turn: the user's message and whatever the agent produced
+                // must survive a session switch, and the error is visible in the transcript.
                 // The whole conversation, including tool calls and results, is saved at once;
                 // persisting single messages here would race with this replace.
                 persistFullHistory(sessionId)
                 runCatching { container.sessionStore.touchSession(sessionId, titleOf(text), _selectedModel.value) }
                 runCatching { container.sessionStore.trim(sessionId) }
+            } else {
+                container.logger.i("Chat", "turn of $sessionId finished after a session switch; not persisted")
             }
             openClients.forEach { runCatching { it.close() } }
             _ui.value = _ui.value.copy(running = false, streaming = "")
@@ -592,6 +586,64 @@ class ChatViewModel(
     }
 
     private fun titleOf(text: String) = text.trim().take(40).ifBlank { "گفتگو" }
+
+    /**
+     * Assembles the tool list of the next turn from the current settings.
+     *
+     * The base list is built first so the self-report can see it: [AppEnvironment.terminalEnabled]
+     * is derived from the actual terminal tools (`shell`/`terminal.*`) instead of the raw
+     * setting, so the agent cannot claim a terminal it does not have (or hide one it does),
+     * e.g. when the profile filters the tools out. `runtimeEngine` and `providerBaseUrl` are
+     * passed through as-is.
+     */
+    private fun buildTools(extra: List<AgentTool>, apiKey: String): List<AgentTool> {
+        val profile = AgentProfile.fromId(settings.agentProfile)
+        fun base() = buildAgentTools(
+            container = container,
+            storeUrl = settings.storeUrl,
+            currency = settings.currency,
+            terminalEnabled = settings.terminalEnabled,
+            workspaceDir = container.workspaceDir(appContext),
+            extraTools = extra,
+            profile = profile,
+            skillCatalog = container.skillCatalog,
+            memoryDir = container.workspaceDir(appContext),
+        )
+        val baseToolNames = base().map { it.name }
+        return buildAgentTools(
+            container = container,
+            storeUrl = settings.storeUrl,
+            currency = settings.currency,
+            terminalEnabled = settings.terminalEnabled,
+            workspaceDir = container.workspaceDir(appContext),
+            extraTools = extra,
+            profile = profile,
+            skillCatalog = container.skillCatalog,
+            memoryDir = container.workspaceDir(appContext),
+            environment = AppEnvironment(
+                appVersion = "0.1.0",
+                packageName = appContext.packageName,
+                deviceModel = android.os.Build.MODEL ?: "?",
+                androidVersion = android.os.Build.VERSION.SDK_INT,
+                locale = java.util.Locale.getDefault().toLanguageTag(),
+                storeConfigured = settings.storeUrl.isNotBlank(),
+                providerConfigured = apiKey.isNotBlank(),
+                mcpServerCount = enabledMcpServers.size,
+                terminalEnabled = terminalAvailable(baseToolNames),
+                toolNames = baseToolNames + SELF_TOOL_NAMES,
+                runtimeEngine = settings.runtimeEngine,
+                providerBaseUrl = settings.providerBaseUrl,
+            ),
+        )
+    }
+
+    /** Recomputes the tool-count badge after a settings change, without waiting for a send. */
+    private fun refreshToolCount() {
+        // A running turn owns the tool list; its own update at the end of the turn is authoritative.
+        if (_ui.value.running) return
+        val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
+        _ui.value = _ui.value.copy(activeToolCount = buildTools(lastExtraTools, apiKey).size)
+    }
 
     /** Moves the live streaming buffer into the transcript as a finished assistant message. */
     private fun flushStreaming() {
@@ -634,10 +686,6 @@ class ChatViewModel(
             }
             _ui.value = _ui.value.copy(sessionCounts = counts)
         }
-    }
-
-    private fun persist(sessionId: String, message: ChatMessage) {
-        viewModelScope.launch { runCatching { container.sessionStore.saveMessage(sessionId, message) } }
     }
 
     /** Saves the whole in-memory conversation, including tool calls, so it resumes exactly. */

@@ -153,10 +153,10 @@ class WorkspaceToolsTest {
         val workspace = temp.newFolder("ws")
         val all = tools(workspace)
 
-        val write = all.getValue("workspace.write").execute(obj("path" to "dir/a.txt", "content" to "سلام دنیا"))
+        val write = all.getValue("write").execute(obj("path" to "dir/a.txt", "content" to "سلام دنیا"))
         assertFalse(write.isError)
 
-        val read = all.getValue("workspace.read").execute(obj("path" to "dir/a.txt"))
+        val read = all.getValue("read").execute(obj("path" to "dir/a.txt"))
         assertFalse(read.isError)
         assertTrue(read.content.contains("سلام دنیا"))
 
@@ -169,7 +169,7 @@ class WorkspaceToolsTest {
     fun `read outside the workspace is rejected`() = runTest {
         val workspace = temp.newFolder("ws")
         temp.newFile("outside.txt").writeText("secret")
-        val read = tools(workspace).getValue("workspace.read").execute(obj("path" to "../outside.txt"))
+        val read = tools(workspace).getValue("read").execute(obj("path" to "../outside.txt"))
 
         assertTrue(read.isError)
     }
@@ -177,7 +177,7 @@ class WorkspaceToolsTest {
     @Test
     fun `write outside the workspace is rejected`() = runTest {
         val workspace = temp.newFolder("ws")
-        val write = tools(workspace).getValue("workspace.write").execute(obj("path" to "../evil.txt", "content" to "x"))
+        val write = tools(workspace).getValue("write").execute(obj("path" to "../evil.txt", "content" to "x"))
 
         assertTrue(write.isError)
     }
@@ -185,7 +185,7 @@ class WorkspaceToolsTest {
     @Test
     fun `hidden paths are rejected`() = runTest {
         val workspace = temp.newFolder("ws")
-        val read = tools(workspace).getValue("workspace.read").execute(obj("path" to ".git/config"))
+        val read = tools(workspace).getValue("read").execute(obj("path" to ".git/config"))
 
         assertTrue(read.isError)
     }
@@ -194,7 +194,7 @@ class WorkspaceToolsTest {
     fun `declares expected risks`() {
         val all = tools(temp.newFolder("ws"))
         assertTrue(all.getValue("workspace.list").risk == RiskLevel.Low)
-        assertTrue(all.getValue("workspace.read").risk == RiskLevel.Low)
-        assertTrue(all.getValue("workspace.write").risk == RiskLevel.Medium)
+        assertTrue(all.getValue("read").risk == RiskLevel.Low)
+        assertTrue(all.getValue("write").risk == RiskLevel.Medium)
     }
 }

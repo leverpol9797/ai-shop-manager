@@ -41,18 +41,27 @@ class AgentProfileTest {
 
     @Test
     fun `consumer allows any low risk tool regardless of family`() {
-        // The real rule is risk OR family: dev.list is Low, so it is offered even outside the shop families.
-        assertTrue(AgentProfile.Consumer.allows(tool("dev.list", RiskLevel.Low)))
+        // The real rule is risk OR family: glob is Low, so it is offered even outside the shop families.
+        assertTrue(AgentProfile.Consumer.allows(tool("glob", RiskLevel.Low)))
     }
 
     @Test
     fun `consumer denies high risk and non shop families`() {
         val consumer = AgentProfile.Consumer
-        assertFalse(consumer.allows(tool("terminal.exec", RiskLevel.High)))
-        assertFalse(consumer.allows(tool("web.fetch", RiskLevel.High)))
+        assertFalse(consumer.allows(tool("shell", RiskLevel.High)))
+        assertFalse(consumer.allows(tool("webfetch", RiskLevel.High)))
         assertFalse(consumer.allows(tool("dev.apply_patch", RiskLevel.High)))
-        assertFalse(consumer.allows(tool("workspace.write", RiskLevel.Medium)))
+        assertFalse(consumer.allows(tool("write", RiskLevel.Medium)))
         assertFalse(consumer.allows(tool("memory.save", RiskLevel.Medium)))
+    }
+
+    @Test
+    fun `consumer web capability is gated by risk, not by a missing family key`() {
+        // `webfetch` is High risk (untrusted network content), so the consumer profile denies it
+        // even though HttpFetchTool is assembled in buildAgentTools for every profile. The
+        // self.capabilities report shows the وب family as ✗ because the tool never reaches the run.
+        assertFalse(AgentProfile.Consumer.allows(tool("webfetch", RiskLevel.High)))
+        assertTrue(AgentProfile.Developer.allows(tool("webfetch", RiskLevel.High)))
     }
 
     @Test
@@ -63,10 +72,10 @@ class AgentProfileTest {
             tool("orders.recent", RiskLevel.Low),
             tool("general.current_time", RiskLevel.Low),
             tool("json.query", RiskLevel.Low),
-            tool("terminal.exec", RiskLevel.High),
-            tool("web.fetch", RiskLevel.High),
+            tool("shell", RiskLevel.High),
+            tool("webfetch", RiskLevel.High),
             tool("dev.apply_patch", RiskLevel.High),
-            tool("workspace.write", RiskLevel.Medium),
+            tool("write", RiskLevel.Medium),
             tool("memory.save", RiskLevel.Medium),
             tool("server__tool", RiskLevel.Medium),
             tool("demo.high_risk_action", RiskLevel.High),

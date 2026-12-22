@@ -192,20 +192,20 @@ object PermissionMatrix {
                 sample("json.query", RiskLevel.Low),
             ),
         ),
-        ToolFamily("وب", listOf(sample("web.fetch", RiskLevel.High))),
-        ToolFamily("ترمینال", listOf(sample("terminal.exec", RiskLevel.High))),
+        ToolFamily("وب", listOf(sample("webfetch", RiskLevel.High))),
+        ToolFamily("ترمینال", listOf(sample("shell", RiskLevel.High))),
         ToolFamily(
             "فضای کاری",
             listOf(
                 sample("workspace.list", RiskLevel.Low),
-                sample("workspace.read", RiskLevel.Low),
-                sample("workspace.write", RiskLevel.Medium),
+                sample("read", RiskLevel.Low),
+                sample("write", RiskLevel.Medium),
             ),
         ),
         ToolFamily(
             "توسعه‌دهنده",
             listOf(
-                sample("dev.list", RiskLevel.Low),
+                sample("glob", RiskLevel.Low),
                 sample("dev.preview_patch", RiskLevel.Medium),
                 sample("dev.apply_patch", RiskLevel.High),
             ),
