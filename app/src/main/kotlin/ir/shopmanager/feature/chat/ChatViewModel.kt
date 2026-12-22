@@ -18,6 +18,11 @@ import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
+import ir.shopmanager.agent.runtime.KmpAgentRuntime
+import ir.shopmanager.agent.runtime.LocalHarnessRuntime
+import ir.shopmanager.agent.runtime.TurnRequest
+import ir.shopmanager.agent.runtime.TurnSink
+import ir.shopmanager.agent.runtime.TurnUpdate
 import ir.shopmanager.agent.mcp.McpClient
 import ir.shopmanager.data.local.McpServerEntity
 import ir.shopmanager.data.local.McpServerRepository
@@ -313,39 +318,58 @@ class ChatViewModel(
                 audit = container.database.auditDao(),
                 logger = container.logger,
             )
-            val loop = AgentLoop(provider, executor, tools)
+            // Engine choice: the KMP Agent Runtime is the designated core; the local harness stays
+            // as an explicit fallback while the runtime integration is being validated on devices.
             var failed = false
-            // AgentLoop reports each call twice: once when it starts (empty result) and once
-            // when it finishes. The first event opens the card, the second fills in its outcome.
             val openToolCards = ArrayDeque<Int>()
-            loop.run(
-                config = AgentLoop.Config(settings.providerBaseUrl, apiKey, _selectedModel.value),
+            val sink = TurnSink { update ->
+                when (update) {
+                    is TurnUpdate.TextDelta -> _ui.value = _ui.value.copy(streaming = _ui.value.streaming + update.text)
+                    is TurnUpdate.ToolStarted -> {
+                        flushStreaming()
+                        openToolCards.addLast(addToolCard(ChatItem.ToolCall(update.name, update.argsSummary, ToolStatus.Running)))
+                    }
+                    is TurnUpdate.ToolFinished -> {
+                        val index = openToolCards.removeFirstOrNull()
+                        updateToolCard(index, ChatItem.ToolCall(update.name, update.summary, if (update.ok) ToolStatus.Ok else ToolStatus.Error, update.result))
+                    }
+                    is TurnUpdate.Failed -> {
+                        failed = true
+                        flushStreaming()
+                        appendItem(ChatItem.Error(update.messageFa))
+                    }
+                    is TurnUpdate.Completed -> Unit
+                }
+            }
+            val request = TurnRequest(
+                baseUrl = settings.providerBaseUrl,
+                apiKey = apiKey,
+                model = _selectedModel.value,
                 history = history,
                 systemPrompt = systemPrompt,
-                onEvent = { ev ->
-                    when (ev) {
-                        is ProviderEvent.TextDelta -> _ui.value = _ui.value.copy(streaming = _ui.value.streaming + ev.text)
-                        is ProviderEvent.Failed -> {
-                            failed = true
-                            // Keep whatever the model already produced, then show the error under it.
-                            flushStreaming()
-                            appendItem(ChatItem.Error(ev.messageFa))
-                        }
-                        is ProviderEvent.AssistantDone -> Unit
-                    }
-                },
-                onToolEvent = { tool, summary, ok, result ->
-                    if (result.isEmpty() && ok) {
-                        // The assistant text that led to this call belongs above the card.
-                        flushStreaming()
-                        val index = addToolCard(ChatItem.ToolCall(tool, summary, ToolStatus.Running))
-                        openToolCards.addLast(index)
-                    } else {
-                        val index = openToolCards.removeFirstOrNull()
-                        updateToolCard(index, ChatItem.ToolCall(tool, summary, if (ok) ToolStatus.Ok else ToolStatus.Error, result))
-                    }
-                },
+                tools = tools,
             )
+            if (settings.runtimeEngine == "local") {
+                LocalHarnessRuntime(
+                    gate = this@ChatViewModel,
+                    audit = container.database.auditDao(),
+                    logger = container.logger,
+                ).runTurn(request, sink)
+            } else {
+                val runtime = KmpAgentRuntime(
+                    storeDir = java.io.File(appContext.noBackupFilesDir, "agent-runtime"),
+                    apiKeyProvider = { apiKey },
+                    baseUrl = settings.providerBaseUrl,
+                    model = _selectedModel.value,
+                    logger = container.logger,
+                )
+                runtime.approvalGate = this@ChatViewModel
+                try {
+                    runtime.runTurn(request, sink)
+                } finally {
+                    runCatching { runtime.close() }
+                }
+            }
             val finalText = _ui.value.streaming
             if (finalText.isNotBlank()) {
                 appendItem(ChatItem.Assistant(finalText))

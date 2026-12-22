@@ -24,6 +24,7 @@ data class ShopSettings(
     val mcpServerName: String = "",
     val terminalEnabled: Boolean = false,
     val agentProfile: String = "consumer",
+    val runtimeEngine: String = "kmp",
 )
 
 class SettingsRepository(private val context: Context) {
@@ -40,6 +41,7 @@ class SettingsRepository(private val context: Context) {
         val mcpServerName = stringPreferencesKey("mcp_server_name")
         val terminalEnabled = booleanPreferencesKey("terminal_enabled")
         val agentProfile = stringPreferencesKey("agent_profile")
+        val runtimeEngine = stringPreferencesKey("runtime_engine")
     }
 
     val settings: Flow<ShopSettings> = context.dataStore.data.map { p ->
@@ -56,6 +58,7 @@ class SettingsRepository(private val context: Context) {
             mcpServerName = p[Keys.mcpServerName] ?: "",
             terminalEnabled = p[Keys.terminalEnabled] ?: false,
             agentProfile = p[Keys.agentProfile] ?: "consumer",
+            runtimeEngine = p[Keys.runtimeEngine] ?: "kmp",
         )
     }
 
@@ -73,6 +76,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAgentEnabled(enabled: Boolean) = edit { it[Keys.agentEnabled] = enabled }
     suspend fun setTerminalEnabled(enabled: Boolean) = edit { it[Keys.terminalEnabled] = enabled }
     suspend fun setAgentProfile(profileId: String) = edit { it[Keys.agentProfile] = profileId }
+    suspend fun setRuntimeEngine(engineId: String) = edit { it[Keys.runtimeEngine] = engineId }
     suspend fun setMcpServer(name: String, url: String) = edit {
         it[Keys.mcpServerName] = name.trim(); it[Keys.mcpServerUrl] = url.trim()
     }

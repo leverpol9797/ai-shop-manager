@@ -31,6 +31,7 @@ data class SettingsUi(
     val agentEnabled: Boolean = true,
     val terminalEnabled: Boolean = false,
     val agentProfile: String = "consumer",
+    val runtimeEngine: String = "kmp",
     val currency: String = "IRT",
     val calendar: String = "jalali",
     val testing: Boolean = false,
@@ -58,6 +59,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             agentEnabled = initial.agentEnabled,
             terminalEnabled = initial.terminalEnabled,
             agentProfile = initial.agentProfile,
+            runtimeEngine = initial.runtimeEngine,
             currency = initial.currency,
             calendar = initial.calendar,
         ),
@@ -92,6 +94,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             agentEnabled = u.agentEnabled,
             terminalEnabled = u.terminalEnabled,
             agentProfile = u.agentProfile,
+            runtimeEngine = u.runtimeEngine,
             currency = u.currency,
             calendar = u.calendar,
         )
@@ -108,6 +111,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             repo.setAgentEnabled(u.agentEnabled)
             repo.setTerminalEnabled(u.terminalEnabled)
             repo.setAgentProfile(u.agentProfile)
+            repo.setRuntimeEngine(u.runtimeEngine)
             repo.setCurrency(u.currency)
             repo.setCalendar(u.calendar)
             if (u.consumerKey.isNotBlank()) container.secretStore.put(SecretStore.WOO_CONSUMER_KEY, u.consumerKey.trim())

@@ -43,6 +43,7 @@ import ir.shopmanager.feature.invoice.InvoiceScreen
 import ir.shopmanager.feature.mcp.McpServersScreen
 import ir.shopmanager.feature.products.ProductsScreen
 import ir.shopmanager.feature.extensions.ExtensionsScreen
+import ir.shopmanager.feature.permissions.AgentPermissionsScreen
 import ir.shopmanager.feature.providers.ProvidersScreen
 import ir.shopmanager.feature.settings.SettingsScreen
 import kotlinx.coroutines.launch
@@ -62,6 +63,7 @@ object Routes {
     const val MCP = "mcp"
     const val PROVIDERS = "providers"
     const val EXTENSIONS = "extensions"
+    const val PERMISSIONS = "permissions"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -146,6 +148,7 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                         onOpenMcp = { navController.navigate(Routes.MCP) },
                         onOpenProviders = { navController.navigate(Routes.PROVIDERS) },
                         onOpenExtensions = { navController.navigate(Routes.EXTENSIONS) },
+                        onOpenPermissions = { navController.navigate(Routes.PERMISSIONS) },
                     )
                 }
                 composable(Routes.MCP) { McpServersScreen(container) }
@@ -153,6 +156,7 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                 composable(Routes.EXTENSIONS) {
                     ExtensionsScreen(container.pluginRegistry, container.skillCatalog)
                 }
+                composable(Routes.PERMISSIONS) { AgentPermissionsScreen() }
                 composable(
                     Routes.INVOICE,
                     arguments = listOf(androidx.navigation.navArgument("orderId") { type = androidx.navigation.NavType.LongType }),

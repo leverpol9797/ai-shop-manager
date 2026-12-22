@@ -15,6 +15,9 @@ import ir.shopmanager.data.woo.WooWriteClient
 import ir.shopmanager.data.woo.WooStoreWriter
 import ir.shopmanager.agent.session.SessionStore
 import ir.shopmanager.agent.plugin.FilePluginStorage
+import ir.shopmanager.agent.plugin.PluginDiscovery
+import ir.shopmanager.agent.plugin.samples.ShopReportPlugin
+import ir.shopmanager.agent.plugin.samples.SkillHelperPlugin
 import ir.shopmanager.agent.plugin.PluginHost
 import ir.shopmanager.agent.plugin.PluginRegistry
 import ir.shopmanager.agent.registry.ToolRegistry
@@ -32,6 +35,9 @@ class ShopApp : android.app.Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Static plugin discovery: compiled-in extensions, no code is loaded from disk or network.
+        container.pluginDiscovery.registerAll()
+        appScope.launch { container.pluginDiscovery.restore() }
     }
 }
 
@@ -84,6 +90,15 @@ class AppContainer(private val context: Context) {
             host = PluginHost(toolRegistry, appVersion = 1, logger = logger),
             logger = logger,
             storage = FilePluginStorage(workspaceDir(context)),
+        )
+    }
+
+    /** Discovered extensions and their lifecycle. */
+    val pluginDiscovery: PluginDiscovery by lazy {
+        PluginDiscovery(
+            registry = pluginRegistry,
+            plugins = listOf(ShopReportPlugin(), SkillHelperPlugin()),
+            logger = logger,
         )
     }
 
