@@ -24,6 +24,7 @@ import ir.shopmanager.agent.registry.ToolRegistry
 import ir.shopmanager.agent.skill.FileSkillStorage
 import ir.shopmanager.agent.skill.SkillCatalog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
@@ -37,7 +38,7 @@ class ShopApp : android.app.Application() {
         container = AppContainer(this)
         // Static plugin discovery: compiled-in extensions, no code is loaded from disk or network.
         container.pluginDiscovery.registerAll()
-        appScope.launch { container.pluginDiscovery.restore() }
+        container.appScope.launch { container.pluginDiscovery.restore() }
     }
 }
 
