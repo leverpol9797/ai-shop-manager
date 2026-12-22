@@ -2,6 +2,7 @@ package ir.shopmanager.agent
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -23,6 +24,7 @@ import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.AppError
 import ir.shopmanager.core.common.Outcome
 import java.io.IOException
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -34,11 +36,45 @@ enum class Role { System, User, Assistant, Tool }
 
 data class ToolCall(val id: String, val name: String, val argumentsJson: String)
 
+/**
+ * One file attached to a user message (an image or a text file).
+ *
+ * [bytes] is a [ByteArray], so the generated data-class equality (reference identity) would be a
+ * trap: [equals]/[hashCode] compare the bytes by content instead. They are never included in logs
+ * or in [toString] output.
+ */
+class MessageAttachment(
+    val mimeType: String,
+    val bytes: ByteArray,
+    val fileName: String = "",
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MessageAttachment) return false
+        return mimeType == other.mimeType &&
+            fileName == other.fileName &&
+            bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = mimeType.hashCode()
+        result = 31 * result + fileName.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        return result
+    }
+
+    /** Never prints the bytes, only their size. */
+    override fun toString(): String =
+        "MessageAttachment(mimeType=$mimeType, fileName=$fileName, byteCount=${bytes.size})"
+}
+
 data class ChatMessage(
     val role: Role,
     val content: String = "",
     val toolCalls: List<ToolCall> = emptyList(),
     val toolCallId: String? = null,
+    /** Files sent with a user message; only [Role.User] messages put them on the wire. */
+    val attachments: List<MessageAttachment> = emptyList(),
 )
 
 sealed interface ProviderEvent {
@@ -280,6 +316,79 @@ private fun ChatMessage.toWire(): JsonObject = buildJsonObject {
                 }
             }
         }
-        else -> put("content", content)
+        // Only user messages carry files; the OpenAI wire format wants content parts for them.
+        Role.User -> {
+            if (attachments.isEmpty()) {
+                put("content", content)
+            } else {
+                putJsonArray("content") { addUserContentParts(content, attachments) }
+            }
+        }
+        Role.System -> put("content", content)
     }
 }
+
+/** Image mimes the OpenAI-compatible wire format accepts as `image_url` parts. */
+private val IMAGE_ATTACHMENT_MIMES = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
+
+/** File mimes that are sent inline as extra text parts (they are plain UTF-8 documents). */
+private val TEXT_ATTACHMENT_MIMES = setOf(
+    "text/plain",
+    "application/json",
+    "text/markdown",
+    "text/csv",
+    "application/xml",
+)
+
+/** Per-file cap for inline text attachments; anything longer is truncated with a notice. */
+private const val MAX_TEXT_ATTACHMENT_CHARS = 20_000
+
+/**
+ * Builds the `content` array of a user message: the message text first, then one part per
+ * attachment. Images become `image_url` data URLs, text files become extra text parts and
+ * anything else is replaced with a short notice. Attachment bytes never reach the logs.
+ */
+private fun JsonArrayBuilder.addUserContentParts(text: String, attachments: List<MessageAttachment>) {
+    add(buildJsonObject {
+        put("type", "text")
+        put("text", text)
+    })
+    for (attachment in attachments) {
+        val mime = attachment.mimeType.lowercase()
+        when (mime) {
+            in IMAGE_ATTACHMENT_MIMES -> add(buildJsonObject {
+                put("type", "image_url")
+                putJsonObject("image_url") {
+                    put("url", "data:$mime;base64,${Base64.getEncoder().encodeToString(attachment.bytes)}")
+                }
+            })
+            in TEXT_ATTACHMENT_MIMES -> add(buildJsonObject {
+                put("type", "text")
+                put("text", attachment.asTextPart())
+            })
+            else -> add(buildJsonObject {
+                put("type", "text")
+                put(
+                    "text",
+                    "پیوست «${attachment.displayName}» با نوع ${attachment.mimeType} برای این مدل پشتیبانی نمی‌شود و ارسال نشد.",
+                )
+            })
+        }
+    }
+}
+
+/** The file header plus UTF-8 content, capped at [MAX_TEXT_ATTACHMENT_CHARS] characters. */
+private fun MessageAttachment.asTextPart(): String {
+    val decoded = bytes.toString(Charsets.UTF_8)
+    val body = if (decoded.length > MAX_TEXT_ATTACHMENT_CHARS) {
+        decoded.take(MAX_TEXT_ATTACHMENT_CHARS) +
+            "\n\n… متن کوتاه شد: فقط $MAX_TEXT_ATTACHMENT_CHARS نویسهٔ اول ارسال شد."
+    } else {
+        decoded
+    }
+    return "\n\n--- فایل: $displayName ---\n$body"
+}
+
+/** File name for the user-facing header; a generic Persian label when the picker gave none. */
+private val MessageAttachment.displayName: String
+    get() = fileName.ifBlank { "پیوست" }

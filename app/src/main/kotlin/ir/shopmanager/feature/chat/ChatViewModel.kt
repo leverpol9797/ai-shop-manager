@@ -1,6 +1,8 @@
 package ir.shopmanager.feature.chat
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import ir.shopmanager.AppContainer
@@ -9,6 +11,7 @@ import ir.shopmanager.agent.AgentTool
 import ir.shopmanager.agent.ApprovalDecision
 import ir.shopmanager.agent.ApprovalGate
 import ir.shopmanager.agent.ChatMessage
+import ir.shopmanager.agent.MessageAttachment
 import ir.shopmanager.agent.OpenAiCompatibleClient
 import ir.shopmanager.agent.PendingApproval
 import ir.shopmanager.agent.ProviderEvent
@@ -16,6 +19,7 @@ import ir.shopmanager.agent.Role
 import ir.shopmanager.agent.ToolExecutor
 import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.profile.AgentProfile
+import ir.shopmanager.agent.self.AppEnvironment
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.runtime.KmpAgentRuntime
@@ -27,16 +31,27 @@ import ir.shopmanager.agent.mcp.McpClient
 import ir.shopmanager.data.local.McpServerEntity
 import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.AgentSessionEntity
+import ir.shopmanager.data.local.AttachmentRef
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.data.secure.SecretStore
+import ir.shopmanager.core.common.Outcome
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrl
+
+/** Maximum number of files that can ride along with one message. */
+const val MAX_PENDING_ATTACHMENTS = 3
+
+/** Character cap for one text file inlined into the message content. */
+private const val MAX_ATTACHMENT_TEXT_CHARS = 20_000
 
 /** Lifecycle of one tool call shown as a card in the transcript. */
 enum class ToolStatus { Running, Ok, Error }
@@ -46,7 +61,10 @@ enum class ToolStatus { Running, Ok, Error }
  * UI can render tool calls, errors and notices as structured components instead of strings.
  */
 sealed interface ChatItem {
-    data class User(val text: String) : ChatItem
+    data class User(
+        val text: String,
+        val attachments: List<AttachmentRef> = emptyList(),
+    ) : ChatItem
     data class Assistant(val text: String) : ChatItem
     data class ToolCall(
         val name: String,
@@ -115,8 +133,15 @@ class ChatViewModel(
     private val _selectedModel = MutableStateFlow(initialSettings.providerModel)
     val selectedModel: StateFlow<String> = _selectedModel.asStateFlow()
 
+    /** Files attached to the next message; cleared after a successful send. */
+    private val _pendingAttachments = MutableStateFlow<List<AttachmentRef>>(emptyList())
+    val pendingAttachments: StateFlow<List<AttachmentRef>> = _pendingAttachments.asStateFlow()
+
     /** Last user message of this session, used by «تلاش دوباره» on an error. */
     private var lastUserText: String? = null
+
+    /** Binary attachments of the last user message, re-sent by «تلاش دوباره». */
+    private var lastUserAttachments: List<MessageAttachment> = emptyList()
     private var approvalDeferred: CompletableDeferred<ApprovalDecision>? = null
     private var runJob: Job? = null
     private var countsJob: Job? = null
@@ -159,6 +184,51 @@ class ChatViewModel(
         _selectedModel.value = model
     }
 
+    /**
+     * Copies the content behind [uri] into the attachment store and queues it for the next
+     * message. MIME type and display name come from the [ContentResolver]; at most
+     * [MAX_PENDING_ATTACHMENTS] files are kept and any failure is shown as a Persian error row.
+     */
+    fun addAttachment(uri: Uri) {
+        if (_pendingAttachments.value.size >= MAX_PENDING_ATTACHMENTS) {
+            appendItem(ChatItem.Error("حداکثر ${MAX_PENDING_ATTACHMENTS.toPersianCount()} پیوست برای هر پیام مجاز است."))
+            return
+        }
+        viewModelScope.launch {
+            val resolver = appContext.contentResolver
+            val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+            val displayName = runCatching { queryDisplayName(uri) }.getOrNull()
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    resolver.openInputStream(uri)?.use { input ->
+                        container.attachmentStore.save(input, displayName, mimeType)
+                    }
+                }.getOrNull()
+            }
+            when (saved) {
+                is Outcome.Ok -> _pendingAttachments.update { current ->
+                    if (current.size >= MAX_PENDING_ATTACHMENTS) current else current + saved.value
+                }
+                is Outcome.Err -> appendItem(ChatItem.Error("پیوست ذخیره نشد: ${saved.error.messageFa}"))
+                null -> appendItem(ChatItem.Error("پیوست ذخیره نشد: فایل قابل خواندن نبود."))
+            }
+        }
+    }
+
+    /** Removes a queued attachment and deletes its stored file. */
+    fun removeAttachment(ref: AttachmentRef) {
+        _pendingAttachments.update { it - ref }
+        viewModelScope.launch { withContext(Dispatchers.IO) { container.attachmentStore.delete(ref) } }
+    }
+
+    /** Best-effort display name of a content URI; the provider may not expose one. */
+    private fun queryDisplayName(uri: Uri): String? =
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            ?.takeIf { it.isNotBlank() }
+
     fun fetchModels() {
         val baseUrl = settings.providerBaseUrl
         val host = runCatching { (if (baseUrl.startsWith("http")) baseUrl.trim() else "https://${baseUrl.trim()}").toHttpUrl().host }.getOrNull()
@@ -196,6 +266,7 @@ class ChatViewModel(
         cancel()
         history.clear()
         lastUserText = null
+        _pendingAttachments.value = emptyList()
         _ui.value = ChatUi(
             sessionId = newSessionId(),
             sessions = _ui.value.sessions,
@@ -210,22 +281,39 @@ class ChatViewModel(
 
     fun openSession(session: AgentSessionEntity) {
         if (_ui.value.running) return
+        _pendingAttachments.value = emptyList()
         viewModelScope.launch {
             val stored = container.sessionStore.loadHistory(session.id)
             history.clear()
             history.addAll(stored)
             lastUserText = stored.lastOrNull { it.role == Role.User }?.content
-            val items = stored.mapNotNull { m ->
-                when (m.role) {
-                    Role.User -> ChatItem.User(m.content)
-                    Role.Assistant -> ChatItem.Assistant(m.content).takeIf { m.content.isNotBlank() }
-                    Role.Tool -> ChatItem.ToolCall(
-                        name = m.content.substringBefore(" → "),
-                        argsSummary = "",
-                        status = ToolStatus.Ok,
-                        resultText = m.content.substringAfter(" → ", m.content),
-                    )
-                    else -> null
+            // Rebuild the visible transcript from the full model history: assistant tool calls
+            // become tool cards (paired with their tool results), so an agent reply is never lost
+            // just because its text was empty.
+            val items = buildList {
+                val pendingCalls = ArrayDeque<String>()
+                for (m in stored) {
+                    when (m.role) {
+                        Role.User -> add(ChatItem.User(m.content))
+                        Role.Assistant -> {
+                            if (m.content.isNotBlank()) add(ChatItem.Assistant(m.content))
+                            m.toolCalls.forEach { call ->
+                                pendingCalls.addLast(call.name)
+                                add(ChatItem.ToolCall(call.name, call.argumentsJson.take(120), ToolStatus.Running))
+                            }
+                        }
+                        Role.Tool -> {
+                            val name = pendingCalls.removeFirstOrNull() ?: m.content.substringBefore(" → ")
+                            val index = indexOfLast { it is ChatItem.ToolCall && it.status == ToolStatus.Running }
+                            if (index >= 0) {
+                                val card = get(index) as ChatItem.ToolCall
+                                set(index, card.copy(status = ToolStatus.Ok, resultText = m.content))
+                            } else {
+                                add(ChatItem.ToolCall(name, "", ToolStatus.Ok, m.content))
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
             }
             _ui.value = _ui.value.copy(sessionId = session.id, items = items, streaming = "")
@@ -254,22 +342,51 @@ class ChatViewModel(
             while (history.size > lastUserIndex) history.removeAt(history.lastIndex)
         }
         // The user bubble is already in the transcript; do not duplicate it.
-        send(text, echoUser = false)
+        send(text, echoUser = false, attachments = lastUserAttachments)
     }
 
-    fun send(text: String, echoUser: Boolean = true) {
-        if (text.isBlank() || _ui.value.running) return
+    /**
+     * Sends [text] plus the queued attachments. Text files are inlined into the message content
+     * (capped at [MAX_ATTACHMENT_TEXT_CHARS] each), images ride as binary [MessageAttachment]s.
+     * After a successful send the pending list is cleared; the stored files stay because the
+     * session metadata references them.
+     */
+    fun send(text: String, echoUser: Boolean = true, attachments: List<MessageAttachment>? = null) {
+        val pending = _pendingAttachments.value
+        if ((text.isBlank() && pending.isEmpty()) || _ui.value.running) return
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY)
         if (apiKey.isNullOrBlank()) {
             _ui.value = _ui.value.copy(notConfigured = true)
             return
         }
         val sessionId = _ui.value.sessionId
-        container.logger.i("Chat", "send session=$sessionId chars=${text.length} model=${_selectedModel.value}")
-        val userMessage = ChatMessage(Role.User, text)
+        val content = buildString {
+            append(text)
+            pending.forEach { ref ->
+                if (ref.isTextAttachment()) {
+                    val inline = container.attachmentStore.readText(ref, MAX_ATTACHMENT_TEXT_CHARS)
+                    if (inline is Outcome.Ok) {
+                        append("\n\n--- فایل: ${ref.fileName} ---\n")
+                        append(inline.value.take(MAX_ATTACHMENT_TEXT_CHARS))
+                    } else {
+                        append("\n\n--- فایل: ${ref.fileName} ---\n(محتوای فایل خوانده نشد)")
+                    }
+                }
+            }
+        }
+        val binary = (attachments ?: pending.mapNotNull { ref ->
+            if (ref.isImageAttachment()) {
+                container.attachmentStore.readBytes(ref)?.let { MessageAttachment(ref.mimeType, it, ref.fileName) }
+            } else {
+                null
+            }
+        })
+        container.logger.i("Chat", "send session=$sessionId chars=${content.length} model=${_selectedModel.value} attachments=${pending.size}")
+        val userMessage = ChatMessage(Role.User, content, attachments = binary)
         history.add(userMessage)
         lastUserText = text
-        if (echoUser) appendItem(ChatItem.User(text))
+        lastUserAttachments = binary
+        if (echoUser) appendItem(ChatItem.User(text, pending))
         _ui.value = _ui.value.copy(running = true, streaming = "", notConfigured = false)
         persist(sessionId, userMessage)
 
@@ -301,6 +418,17 @@ class ChatViewModel(
                         appendItem(ChatItem.Error("MCP ${server.name}: ${init.error.messageFa}"))
                 }
             }
+            val baseToolNames = buildAgentTools(
+                container = container,
+                storeUrl = settings.storeUrl,
+                currency = settings.currency,
+                terminalEnabled = settings.terminalEnabled,
+                workspaceDir = container.workspaceDir(appContext),
+                extraTools = extra,
+                profile = AgentProfile.fromId(settings.agentProfile),
+                skillCatalog = container.skillCatalog,
+                memoryDir = container.workspaceDir(appContext),
+            ).map { it.name }
             val tools = buildAgentTools(
                 container = container,
                 storeUrl = settings.storeUrl,
@@ -310,6 +438,19 @@ class ChatViewModel(
                 extraTools = extra,
                 profile = AgentProfile.fromId(settings.agentProfile),
                 skillCatalog = container.skillCatalog,
+                memoryDir = container.workspaceDir(appContext),
+                environment = AppEnvironment(
+                    appVersion = "0.1.0",
+                    packageName = appContext.packageName,
+                    deviceModel = android.os.Build.MODEL ?: "?",
+                    androidVersion = android.os.Build.VERSION.SDK_INT,
+                    locale = java.util.Locale.getDefault().toLanguageTag(),
+                    storeConfigured = settings.storeUrl.isNotBlank(),
+                    providerConfigured = apiKey.isNotBlank(),
+                    mcpServerCount = enabledMcpServers.size,
+                    terminalEnabled = settings.terminalEnabled,
+                    toolNames = baseToolNames + listOf("self.environment", "self.capabilities"),
+                ),
             )
             _ui.value = _ui.value.copy(activeToolCount = tools.size)
             val executor = ToolExecutor(
@@ -374,12 +515,16 @@ class ChatViewModel(
             if (finalText.isNotBlank()) {
                 appendItem(ChatItem.Assistant(finalText))
             }
-            if (!failed) {
+            // Saved even after a failed turn: the user's message and whatever the agent produced
+            // must survive a session switch, and the error is visible in the transcript.
+            run {
                 // The whole conversation, including tool calls and results, is saved at once;
                 // persisting single messages here would race with this replace.
                 persistFullHistory(sessionId)
                 runCatching { container.sessionStore.touchSession(sessionId, titleOf(text), _selectedModel.value) }
                 runCatching { container.sessionStore.trim(sessionId) }
+                // The files stay in the store: the persisted user message references them.
+                if (attachments == null) _pendingAttachments.value = emptyList()
             }
             openClients.forEach { runCatching { it.close() } }
             _ui.value = _ui.value.copy(running = false, streaming = "")

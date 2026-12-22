@@ -10,6 +10,10 @@ import ir.shopmanager.agent.dev.DevTools
 import ir.shopmanager.agent.dev.DeveloperWorkspace
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.shop.OrderTools
+import ir.shopmanager.agent.self.AppEnvironment
+import ir.shopmanager.agent.self.MemoryStore
+import ir.shopmanager.agent.self.MemoryTools
+import ir.shopmanager.agent.self.SelfTools
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.skill.SkillTools
 import ir.shopmanager.agent.shop.WooWriteTools
@@ -204,6 +208,8 @@ fun buildAgentTools(
     extraTools: List<AgentTool> = emptyList(),
     profile: AgentProfile = AgentProfile.Consumer,
     skillCatalog: SkillCatalog? = null,
+    memoryDir: File? = null,
+    environment: AppEnvironment? = null,
 ): List<AgentTool> {
     val tools = mutableListOf<AgentTool>()
     container.wooStore(storeUrl)?.let { store ->
@@ -223,6 +229,10 @@ fun buildAgentTools(
         }
     }
     skillCatalog?.let { tools += SkillTools(it).all() }
+    environment?.let { env ->
+        tools += SelfTools { env }.all()
+    }
+    memoryDir?.let { dir -> tools += MemoryTools(MemoryStore(dir)).all() }
     tools += extraTools
     // Keeps the approval path exercised in development builds; removed once real writes are tested.
     if (profile == AgentProfile.Developer) tools += DemoHighRiskTool()

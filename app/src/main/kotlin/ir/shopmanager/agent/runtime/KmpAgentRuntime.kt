@@ -4,6 +4,7 @@ package ir.shopmanager.agent.runtime
 
 import cc.noharry.agent.ApprovalPolicy
 import cc.noharry.agent.ApprovalState
+import cc.noharry.agent.InputPart
 import cc.noharry.agent.ItemStatus
 import cc.noharry.agent.RespondResult
 import cc.noharry.agent.TurnError
@@ -106,8 +107,8 @@ class KmpAgentRuntime(
 
     override suspend fun runTurn(request: TurnRequest, sink: TurnSink) {
         turnMutex.withLock {
-            val trigger = request.history.lastOrNull { it.role == Role.User }?.content
-            if (trigger.isNullOrBlank()) {
+            val lastUser = request.history.lastOrNull { it.role == Role.User }
+            if (lastUser == null || (lastUser.content.isBlank() && lastUser.attachments.isEmpty())) {
                 sink.emit(TurnUpdate.Failed("پیام کاربر خالی است؛ چیزی برای ارسال به موتور عامل وجود ندارد."))
                 return
             }
@@ -118,9 +119,14 @@ class KmpAgentRuntime(
                     providerTrustLevels = mapOf(ShopToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY),
                     approvalPolicy = ApprovalPolicy.ASK,
                 )
-                val input = buildTurnInput(request.history, isNewSession) ?: trigger
-                logger?.i("KmpRuntime", "start turn session=${activeSession.id.value} tools=${request.tools.size} chars=${input.length} new=$isNewSession")
-                val handle = activeSession.startTurn(TurnInput.text(input), binding = binding)
+                val input = buildTurnInput(request.history, isNewSession)
+                if (input == null) {
+                    sink.emit(TurnUpdate.Failed("پیام کاربر خالی است؛ چیزی برای ارسال به موتور عامل وجود ندارد."))
+                    return
+                }
+                val textChars = input.parts.filterIsInstance<InputPart.Text>().sumOf { it.text.length }
+                logger?.i("KmpRuntime", "start turn session=${activeSession.id.value} tools=${request.tools.size} chars=$textChars parts=${input.parts.size} new=$isNewSession")
+                val handle = activeSession.startTurn(input, binding = binding)
                 currentHandle = handle
                 collectTurn(handle, request.tools, sink)
             } catch (e: CancellationException) {
@@ -222,22 +228,60 @@ class KmpAgentRuntime(
     }
 
     /**
-     * The runtime's session already holds earlier turns, so only a brand-new session gets the
-     * flattened history prefix. Returns null when the plain trigger message is enough.
+     * Builds the runtime turn input.
+     *
+     * Only the LAST user message's attachments become native input parts: images the runtime
+     * supports become [InputPart.Image] and plain-text documents become [InputPart.Text] with a
+     * file header. Every other attachment kind is skipped. All earlier messages (and any
+     * attachment of older messages) stay flattened text, because the runtime has no public
+     * history-import API; on a brand-new session the earlier history is prefixed as a transcript,
+     * while later turns send only the trigger message and rely on the runtime's durable history.
+     *
+     * Returns null when the last user message has neither text nor a mappable attachment.
      */
-    private fun buildTurnInput(history: List<ChatMessage>, isNewSession: Boolean): String? {
-        if (!isNewSession) return null
+    private fun buildTurnInput(history: List<ChatMessage>, isNewSession: Boolean): TurnInput? {
         val triggerIndex = history.indexOfLast { it.role == Role.User }
-        if (triggerIndex <= 0) return null
-        val transcript = history.subList(0, triggerIndex)
-            .filter { it.role != Role.System }
-            .joinToString("\n\n") { it.asTranscriptLine() }
-        if (transcript.isBlank()) return null
-        return "گفتگوی قبلی (فقط برای زمینه):\n$transcript\n\nپیام جدید کاربر:\n${history[triggerIndex].content}"
+        if (triggerIndex < 0) return null
+        val trigger = history[triggerIndex]
+        val transcriptPrefix = if (isNewSession && triggerIndex > 0) {
+            val transcript = history.subList(0, triggerIndex)
+                .filter { it.role != Role.System }
+                .joinToString("\n\n") { it.asTranscriptLine() }
+            if (transcript.isBlank()) null else "گفتگوی قبلی (فقط برای زمینه):\n$transcript\n\nپیام جدید کاربر:\n"
+        } else {
+            null
+        }
+        val parts = mutableListOf<InputPart>()
+        val text = (transcriptPrefix ?: "") + trigger.content
+        if (text.isNotBlank()) parts += InputPart.Text(text)
+        for (attachment in trigger.attachments) {
+            attachment.toInputPart()?.let(parts::add)
+        }
+        if (parts.isEmpty()) return null
+        return TurnInput.of(*parts.toTypedArray())
+    }
+
+    /**
+     * Maps one app attachment onto the runtime input parts this adapter can feed.
+     * The runtime has no inline file part: text documents travel as text, images as images,
+     * and everything else is skipped (the model would not understand it).
+     */
+    private fun ir.shopmanager.agent.MessageAttachment.toInputPart(): InputPart? = when (mimeType.lowercase()) {
+        in IMAGE_INPUT_MIMES -> InputPart.Image(bytes, mimeType.lowercase())
+        in TEXT_INPUT_MIMES -> {
+            val decoded = bytes.toString(Charsets.UTF_8)
+            val body = if (decoded.length > MAX_INPUT_TEXT_CHARS) {
+                decoded.take(MAX_INPUT_TEXT_CHARS) + "\n\n… متن کوتاه شد."
+            } else {
+                decoded
+            }
+            InputPart.Text("\n\n--- فایل: ${fileName.ifBlank { "پیوست" }} ---\n$body")
+        }
+        else -> null
     }
 
     private fun ChatMessage.asTranscriptLine(): String = when (role) {
-        Role.User -> "user: $content"
+        Role.User -> "user: $content${attachmentNote()}"
         Role.Assistant -> buildString {
             append("assistant: $content")
             if (toolCalls.isNotEmpty()) {
@@ -247,6 +291,10 @@ class KmpAgentRuntime(
         Role.Tool -> "tool result: $content"
         Role.System -> "system: $content"
     }
+
+    /** Older attachments stay flattened: only their names are kept in the transcript. */
+    private fun ChatMessage.attachmentNote(): String =
+        if (attachments.isEmpty()) "" else attachments.joinToString(prefix = " [پیوست: ", postfix = "]", separator = "، ") { it.fileName.ifBlank { it.mimeType } }
 
     private suspend fun collectTurn(handle: TurnHandle, tools: List<AgentTool>, sink: TurnSink) {
         val streamed = StringBuilder()
@@ -390,6 +438,21 @@ class KmpAgentRuntime(
         private const val MSG_SUFFIX = ".msg"
         private const val SUMMARY_CHARS = 200
         private const val ARG_CHARS = 80
+
+        /** Image mimes the runtime's [InputPart.Image] can carry (PNG, JPEG and WebP). */
+        private val IMAGE_INPUT_MIMES = setOf("image/png", "image/jpeg", "image/webp")
+
+        /** Plain-text document mimes that are sent as text parts. */
+        private val TEXT_INPUT_MIMES = setOf(
+            "text/plain",
+            "application/json",
+            "text/markdown",
+            "text/csv",
+            "application/xml",
+        )
+
+        /** Per-file cap for text attachments sent to the runtime. */
+        private const val MAX_INPUT_TEXT_CHARS = 20_000
 
         /** Persian text for the runtime error codes this adapter expects. */
         private val errorMessagesFa: Map<String, String> = buildMap {

@@ -87,6 +87,8 @@ data class AgentMessageEntity(
     val toolCallsJson: String? = null,
     val toolCallId: String? = null,
     val createdAt: Long,
+    /** Serialized metadata of the message attachments; bytes never live in Room. */
+    val attachmentsJson: String? = null,
 )
 
 @Dao
@@ -209,7 +211,7 @@ interface ProviderProfileDao {
         McpServerEntity::class,
         ProviderProfileEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class ShopDatabase : RoomDatabase() {
@@ -254,6 +256,16 @@ abstract class ShopDatabase : RoomDatabase() {
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS `provider_profile` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `baseUrl` TEXT NOT NULL, `model` TEXT NOT NULL, `isActive` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `lastStatus` TEXT)",
                 )
+            }
+        }
+
+        /**
+         * Adds attachment metadata to chat messages. Only the serialized metadata is stored;
+         * attachment bytes live in the private files directory (see AttachmentStore).
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE agent_message ADD COLUMN attachmentsJson TEXT")
             }
         }
     }
