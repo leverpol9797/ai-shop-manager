@@ -22,7 +22,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 
@@ -148,7 +148,7 @@ class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
         override val risk = RiskLevel.Low
         override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
         override suspend fun execute(args: JsonObject): ToolResult {
-            val now = Clock.System.now()
+            val now = Instant.fromEpochMilliseconds(java.lang.System.currentTimeMillis())
             val zone = TimeZone.currentSystemDefault()
             val local = now.toLocalDateTime(zone)
             val jalali = ir.shopmanager.core.common.JalaliDate.fromInstant(now, zone)
