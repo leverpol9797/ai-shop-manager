@@ -55,6 +55,13 @@ class ChatViewModel(
 
     /** Kept in sync by the screen so settings changes apply without recreating the VM. */
     var settings: ShopSettings = initialSettings
+        private set
+
+    /** Applies new settings and refetches the model list when the provider endpoint changed. */
+    fun onSettingsChanged(newSettings: ShopSettings) {
+        settings = newSettings
+        if (newSettings.providerBaseUrl != lastModelsBaseUrl) fetchModels()
+    }
 
     private val _ui = MutableStateFlow(ChatUi(sessionId = newSessionId()))
     val ui: StateFlow<ChatUi> = _ui.asStateFlow()
