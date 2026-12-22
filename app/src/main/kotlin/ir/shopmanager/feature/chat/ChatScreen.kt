@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -64,7 +65,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val vm: ChatViewModel = viewModel { ChatViewModel(container, appContext, settings) }
     // Settings may change while the chat stays in the back stack: refresh without recreating the VM.
-    androidx.compose.runtime.LaunchedEffect(settings) { vm.settings = settings }
+    androidx.compose.runtime.LaunchedEffect(settings) { vm.onSettingsChanged(settings) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val selectedModel by vm.selectedModel.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
@@ -141,8 +142,17 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                         )
                     }
                     DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("به‌روزرسانی فهرست مدل‌ها") },
+                            onClick = { vm.fetchModels() },
+                            leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
+                        )
                         if (ui.availableModels.isEmpty()) {
-                            DropdownMenuItem(text = { Text("در تنظیمات «دریافت مدل‌ها» را بزن") }, onClick = { modelMenuOpen = false })
+                            DropdownMenuItem(
+                                text = { Text(ui.modelsError ?: "در تنظیمات «دریافت مدل‌ها» را بزن", maxLines = 2) },
+                                onClick = { modelMenuOpen = false },
+                                enabled = false,
+                            )
                         }
                         ui.availableModels.forEach { model ->
                             DropdownMenuItem(
@@ -156,7 +166,8 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                     }
                 }
                 Text(
-                    "${ui.availableModels.size} مدل · ${ui.activeToolCount} ابزار",
+                    if (ui.modelsError != null && ui.availableModels.isEmpty()) "فهرست مدل‌ها در دسترس نیست"
+                    else "${ui.availableModels.size} مدل · ${ui.activeToolCount} ابزار",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

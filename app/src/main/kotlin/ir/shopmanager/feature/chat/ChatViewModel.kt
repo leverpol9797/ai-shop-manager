@@ -43,6 +43,7 @@ data class ChatUi(
     val pendingApproval: PendingApproval? = null,
     val notConfigured: Boolean = false,
     val availableModels: List<String> = emptyList(),
+    val modelsError: String? = null,
     val activeToolCount: Int = 0,
 )
 
@@ -65,6 +66,7 @@ class ChatViewModel(
     private var runJob: Job? = null
     private val history = mutableListOf<ChatMessage>()
     private var enabledMcpServers: List<McpServerEntity> = emptyList()
+    private var lastModelsBaseUrl: String? = null
 
     private val systemPrompt = """
         تو دستیار مدیر یک فروشگاه ووکامرس هستی و فارسی و کوتاه پاسخ می‌دهی.
@@ -96,12 +98,19 @@ class ChatViewModel(
     }
 
     fun fetchModels() {
+        val baseUrl = settings.providerBaseUrl
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
+        lastModelsBaseUrl = baseUrl
+        if (apiKey.isBlank()) {
+            _ui.value = _ui.value.copy(availableModels = emptyList(), modelsError = "کلید سرویس مدل ثبت نشده است.")
+            return
+        }
         viewModelScope.launch {
-            when (val r = OpenAiCompatibleClient(container.logger).listModels(settings.providerBaseUrl, apiKey)) {
-                is ir.shopmanager.core.common.Outcome.Ok -> _ui.value = _ui.value.copy(availableModels = r.value)
+            when (val r = OpenAiCompatibleClient(container.logger).listModels(baseUrl, apiKey)) {
+                is ir.shopmanager.core.common.Outcome.Ok ->
+                    _ui.value = _ui.value.copy(availableModels = r.value, modelsError = null)
                 is ir.shopmanager.core.common.Outcome.Err ->
-                    appendLine(ChatLine("دریافت مدل‌ها: ${r.error.messageFa}", ChatLine.Kind.Error))
+                    _ui.value = _ui.value.copy(modelsError = r.error.messageFa)
             }
         }
     }
