@@ -125,6 +125,10 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                         container,
                         settings,
                         onInvoice = { order -> navController.navigate("invoice/${order.id}") },
+                        onOpenSettings = { navController.navigate(Dest.Settings.route) },
+                        onOpenInventory = { navController.navigate(Dest.Inventory.route) },
+                        onOpenProducts = { navController.navigate(Dest.Products.route) },
+                        onOpenChat = { navController.navigate(Dest.Chat.route) },
                     )
                 }
                 composable(Dest.Products.route) { ProductsScreen(container, settings) }

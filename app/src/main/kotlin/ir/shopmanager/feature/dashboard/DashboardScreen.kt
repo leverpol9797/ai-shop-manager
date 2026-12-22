@@ -87,12 +87,12 @@ fun DashboardScreen(
             title = "اتصال برقرار نشد",
             detail = ui.error,
             action = {
-                androidx.compose.material3.Button(onClick = { vm.load(refresh = true) }) { Text("تلاش دوباره") }
+                androidx.compose.material3.Button(onClick = { vm.load() }) { Text("تلاش دوباره") }
             },
         )
         else -> PullToRefreshBox(
             isRefreshing = ui.refreshing,
-            onRefresh = { vm.load(refresh = ui.store != null) },
+            onRefresh = { vm.load(refresh = true) },
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(

@@ -57,10 +57,12 @@ fun setupItems(setup: SetupState): List<SetupItem> = listOf(
 )
 
 /**
- * Card shown on the dashboard while setup is incomplete. It only reports state and asks the
- * host to navigate to settings through [onOpenSettings]; it never writes settings itself.
+ * Card shown on the dashboard while required setup is incomplete (store + model key).
+ * The optional MCP/terminal rows stay visible with a pending circle, but do not keep
+ * the card on screen once the required parts are done.
  *
- * The card hides once every row (including the optional ones) is done.
+ * It only reports state and asks the host to navigate to settings through
+ * [onOpenSettings]; it never writes settings itself.
  */
 @Composable
 fun SetupChecklist(
@@ -68,7 +70,7 @@ fun SetupChecklist(
     onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    if (setup.allComplete) return
+    if (setup.requiredComplete) return
     val items = setupItems(setup)
     val doneCount = items.count { it.done }
 

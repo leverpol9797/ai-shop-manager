@@ -6,6 +6,7 @@ import ir.shopmanager.agent.net.HttpFetchTool
 import ir.shopmanager.agent.net.JsonTool
 import ir.shopmanager.agent.shell.ShellTool
 import ir.shopmanager.agent.shell.WorkspaceTools
+import ir.shopmanager.agent.shop.OrderTools
 import ir.shopmanager.agent.shop.WooWriteTools
 import ir.shopmanager.core.common.Outcome
 import java.io.File
@@ -198,6 +199,7 @@ fun buildAgentTools(
     val tools = mutableListOf<AgentTool>()
     container.wooStore(storeUrl)?.let { store ->
         tools += ShopTools(store, currency).all().filter { it.name != "audit.recent" }
+        tools += OrderTools(store, currency).all()
         container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency).all() }
     }
     tools += GeneralTools().all()

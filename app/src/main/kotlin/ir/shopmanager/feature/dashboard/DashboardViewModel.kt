@@ -76,8 +76,15 @@ class DashboardViewModel(
             _ui.value = _ui.value.copy(loading = !refresh, refreshing = refresh, error = null, setup = setup)
             val store = container.wooStore(settings.storeUrl)
             if (store == null) {
-                _ui.value = DashboardUi(
+                // Keep the checklist and quick actions reachable; only the store data is unavailable.
+                _ui.value = _ui.value.copy(
                     loading = false,
+                    refreshing = false,
+                    store = null,
+                    sales = null,
+                    orders = emptyList(),
+                    lowStock = emptyList(),
+                    offlineNotice = false,
                     error = "فروشگاه هنوز تنظیم نشده. از بخش تنظیمات آدرس فروشگاه و کلیدهای ووکامرس را وارد کن.",
                     setup = setup,
                 )
@@ -85,7 +92,23 @@ class DashboardViewModel(
             }
             when (val info = store.testConnection()) {
                 is Outcome.Err -> {
-                    _ui.value = DashboardUi(loading = false, error = info.error.messageFa, setup = setup)
+                    // Keep the last data visible on a failed refresh; only a cold load shows the error alone.
+                    _ui.value = if (refresh && _ui.value.store != null) {
+                        _ui.value.copy(refreshing = false, error = info.error.messageFa, offlineNotice = true, setup = setup)
+                    } else {
+                        _ui.value.copy(
+                            loading = false,
+                            refreshing = false,
+                            store = null,
+                            sales = null,
+                            orders = emptyList(),
+                            lowStock = emptyList(),
+                            orderStatusCounts = emptyMap(),
+                            offlineNotice = false,
+                            error = info.error.messageFa,
+                            setup = setup,
+                        )
+                    }
                     return@launch
                 }
                 is Outcome.Ok -> {
