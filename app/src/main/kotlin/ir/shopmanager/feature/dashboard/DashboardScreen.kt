@@ -28,9 +28,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,30 +42,48 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.AppContainer
 import ir.shopmanager.core.common.formatMoney
+import ir.shopmanager.core.common.toPersianDigits
 import ir.shopmanager.core.model.OrderSummary
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.ui.LoadingState
-import ir.shopmanager.ui.components.DateRangeChips
 import ir.shopmanager.ui.MessageState
+import ir.shopmanager.ui.components.DateRangeChips
+import ir.shopmanager.ui.components.QuickActions
+import ir.shopmanager.ui.components.SetupChecklist
 
+/**
+ * Home overview: setup checklist while incomplete, quick actions, sales/order stat cards,
+ * low stock and recent orders (tap opens the order detail sheet).
+ *
+ * Navigation stays with the host: every callback defaults to a no-op and is wired by nav later.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     container: AppContainer,
     settings: ShopSettings,
     onInvoice: (OrderSummary) -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    onOpenInventory: () -> Unit = {},
+    onOpenProducts: () -> Unit = {},
+    onOpenChat: () -> Unit = {},
 ) {
     val vm: DashboardViewModel = viewModel(key = "dashboard-${settings.storeUrl}") {
-        DashboardViewModel(container, settings.storeUrl)
+        DashboardViewModel(container, settings)
     }
     val ui by vm.ui.collectAsStateWithLifecycle()
-    var rangeDays by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(0) }
+    var rangeDays by rememberSaveable { mutableStateOf(0) }
     val currency = if (settings.currency.isBlank()) "IRT" else settings.currency
     var selectedOrder by remember { mutableStateOf<OrderSummary?>(null) }
 
+    // Setup flags read secrets' presence from the container, so re-derive them when settings change.
+    LaunchedEffect(settings) { vm.onSettingsChanged(settings) }
+
     when {
         ui.loading -> LoadingState()
-        ui.error != null && ui.store == null -> MessageState(
+        // A configured store that cannot be reached is a real connection error; an unconfigured
+        // one falls through so the setup checklist can guide the user instead.
+        ui.store == null && ui.error != null && ui.setup.storeConfigured -> MessageState(
             title = "اتصال برقرار نشد",
             detail = ui.error,
             action = {
@@ -72,7 +92,7 @@ fun DashboardScreen(
         )
         else -> PullToRefreshBox(
             isRefreshing = ui.refreshing,
-            onRefresh = { vm.load(refresh = true) },
+            onRefresh = { vm.load(refresh = ui.store != null) },
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
@@ -82,9 +102,12 @@ fun DashboardScreen(
                 item {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(ui.store?.name.orEmpty(), style = MaterialTheme.typography.titleLarge)
                             Text(
-                                "نسخه ووکامرس: ${ui.store?.wcVersion ?: "?"}",
+                                ui.store?.name?.takeIf { it.isNotBlank() } ?: settings.storeName.ifBlank { "داشبورد" },
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                if (ui.store != null) "نسخه ووکامرس: ${ui.store?.wcVersion ?: "?"}" else "فروشگاه متصل نشده",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -95,11 +118,21 @@ fun DashboardScreen(
                     }
                 }
                 item {
+                    SetupChecklist(setup = ui.setup, onOpenSettings = onOpenSettings)
+                }
+                item {
+                    QuickActions(
+                        onOpenInventory = onOpenInventory,
+                        onOpenProducts = onOpenProducts,
+                        onOpenChat = onOpenChat,
+                    )
+                }
+                item {
                     DateRangeChips(selectedDays = rangeDays, onSelect = { rangeDays = it })
                 }
                 item {
                     StatCard(
-                        title = if (rangeDays <= 1) "فروش امروز" else "فروش بازهٔ ${rangeDays} روزه",
+                        title = if (rangeDays <= 1) "فروش امروز" else "فروش بازهٔ ${rangeDays.toPersianDigits()} روزه",
                         value = ui.sales?.let { formatMoney(it.totalSales, currency) } ?: "—",
                         icon = { Icon(Icons.Filled.ShoppingCart, contentDescription = null) },
                     )
@@ -107,9 +140,14 @@ fun DashboardScreen(
                 item {
                     StatCard(
                         title = "سفارش‌های امروز",
-                        value = ui.sales?.totalOrders?.toString() ?: "—",
+                        value = ui.sales?.totalOrders?.toPersianDigits() ?: "—",
                         icon = { Icon(Icons.Filled.ShoppingCart, contentDescription = null) },
                     )
+                }
+                if (ui.orderStatusCounts.isNotEmpty()) {
+                    item {
+                        OrderStatusBreakdown(counts = ui.orderStatusCounts)
+                    }
                 }
                 if (ui.offlineNotice) {
                     item {
@@ -139,7 +177,11 @@ fun DashboardScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            Text("${p.stockQuantity ?: 0}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                            Text(
+                                (p.stockQuantity ?: 0).toPersianDigits(),
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
                 }
@@ -180,6 +222,37 @@ fun DashboardScreen(
             onDismiss = { selectedOrder = null },
             onInvoice = { onInvoice(it); selectedOrder = null },
         )
+    }
+}
+
+/**
+ * Compact counts of the recent orders per Persian status. A wrapping row via FlowRow keeps
+ * it readable on narrow screens without a dependency.
+ */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun OrderStatusBreakdown(counts: Map<String, Int>) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("وضعیت سفارش‌های اخیر", style = MaterialTheme.typography.titleMedium)
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                counts.forEach { (label, count) ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Text(
+                            "$label: ${count.toPersianDigits()}",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

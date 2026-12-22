@@ -143,6 +143,17 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                     }
                     DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
                         DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "منبع: ${ui.modelsHost ?: "نامشخص"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            onClick = {},
+                            enabled = false,
+                        )
+                        DropdownMenuItem(
                             text = { Text("به‌روزرسانی فهرست مدل‌ها") },
                             onClick = { vm.fetchModels() },
                             leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
@@ -168,6 +179,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                 Text(
                     if (ui.modelsError != null && ui.availableModels.isEmpty()) "فهرست مدل‌ها در دسترس نیست"
                     else "${ui.availableModels.size} مدل · ${ui.activeToolCount} ابزار",
+                    // host shown in the dropdown header, see below
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

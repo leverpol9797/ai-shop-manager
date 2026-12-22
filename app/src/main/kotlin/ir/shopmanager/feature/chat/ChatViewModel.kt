@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
 data class ChatLine(val text: String, val kind: Kind) {
     enum class Kind { User, Assistant, Tool, Error, Info }
@@ -44,6 +45,7 @@ data class ChatUi(
     val notConfigured: Boolean = false,
     val availableModels: List<String> = emptyList(),
     val modelsError: String? = null,
+    val modelsHost: String? = null,
     val activeToolCount: Int = 0,
 )
 
@@ -106,6 +108,8 @@ class ChatViewModel(
 
     fun fetchModels() {
         val baseUrl = settings.providerBaseUrl
+        val host = runCatching { (if (baseUrl.startsWith("http")) baseUrl.trim() else "https://${baseUrl.trim()}").toHttpUrl().host }.getOrNull()
+        _ui.value = _ui.value.copy(modelsHost = host)
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
         lastModelsBaseUrl = baseUrl
         if (apiKey.isBlank()) {

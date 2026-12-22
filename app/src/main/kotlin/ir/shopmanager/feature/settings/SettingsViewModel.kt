@@ -125,6 +125,8 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
     fun fetchModels() {
         val u = _ui.value
         viewModelScope.launch {
+            // Persist the endpoint first: other screens read the saved settings, not this form.
+            container.settingsRepository.setProvider(u.providerBaseUrl, u.providerModel)
             _ui.value = _ui.value.copy(fetchingModels = true, modelsMessage = null)
             val key = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
             when (val r = OpenAiCompatibleClient(container.logger).listModels(u.providerBaseUrl, key)) {
@@ -146,6 +148,7 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
     fun testProvider() {
         val u = _ui.value
         viewModelScope.launch {
+            container.settingsRepository.setProvider(u.providerBaseUrl, u.providerModel)
             _ui.value = _ui.value.copy(providerTesting = true, providerTestMessage = null)
             val key = container.secretStore.get(SecretStore.PROVIDER_API_KEY)
             if (key.isNullOrBlank()) {
