@@ -22,6 +22,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import kotlinx.datetime.Clock
+import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 
 /** Risk level decides whether the agent may run a tool without the user seeing it first. */
@@ -146,8 +148,8 @@ class GeneralTools(private val auditReader: (suspend () -> String)? = null) {
         override val risk = RiskLevel.Low
         override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
         override suspend fun execute(args: JsonObject): ToolResult {
-            val now = kotlinx.datetime.Clock.System.now()
-            val zone = kotlinx.datetime.TimeZone.currentSystemDefault()
+            val now = Clock.System.now()
+            val zone = TimeZone.currentSystemDefault()
             val local = now.toLocalDateTime(zone)
             val jalali = ir.shopmanager.core.common.JalaliDate.fromInstant(now, zone)
             return ToolResult("میلادی: ${local.date} ${local.hour}:${local.minute} | شمسی: $jalali | منطقه: ${zone.id}")
