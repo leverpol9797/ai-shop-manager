@@ -175,10 +175,53 @@ class SelfToolsTest {
     }
 
     @Test
-    fun `both self tools are low risk and take no parameters`() {
+    fun `tools lists the exact sorted names with a count`() = runTest {
+        val environment = env.copy(toolNames = listOf("webfetch", "orders.recent", "products.search", "self.tools"))
+        val result = tools(environment).getValue("self.tools").execute(JsonObject(emptyMap()))
+
+        assertFalse(result.isError)
+        val lines = result.content.lines()
+        assertTrue(lines.contains("- orders.recent"))
+        assertTrue(lines.contains("- products.search"))
+        assertTrue(lines.contains("- self.tools"))
+        assertTrue(lines.contains("- webfetch"))
+        // Sorted, one per line, no duplicates: the order in the snapshot must not leak through.
+        val names = lines.filter { it.startsWith("- ") && !it.startsWith("- تعداد") }.map { it.removePrefix("- ") }
+        assertEquals(names.sorted(), names)
+        assertEquals(listOf("orders.recent", "products.search", "self.tools", "webfetch"), names)
+        assertTrue(result.content.trimEnd().endsWith("- تعداد: 4"))
+    }
+
+    @Test
+    fun `tools deduplicates repeated names before counting`() = runTest {
+        val environment = env.copy(toolNames = listOf("shell", "shell", "read"))
+        val text = tools(environment).getValue("self.tools").execute(JsonObject(emptyMap())).content
+
+        assertEquals(1, text.lines().count { it == "- shell" })
+        assertTrue(text.trimEnd().endsWith("- تعداد: 2"))
+    }
+
+    @Test
+    fun `tools includes itself when the snapshot lists it`() = runTest {
+        val environment = env.copy(toolNames = listOf("self.environment", "self.capabilities", "self.tools"))
+        val text = tools(environment).getValue("self.tools").execute(JsonObject(emptyMap())).content
+
+        assertTrue(text.contains("- self.tools"))
+        assertTrue(text.trimEnd().endsWith("- تعداد: 3"))
+    }
+
+    @Test
+    fun `tools reports an empty list with a Persian message`() = runTest {
+        val text = tools(env.copy(toolNames = emptyList())).getValue("self.tools").execute(JsonObject(emptyMap())).content
+
+        assertEquals("هیچ ابزاری در اختیار ندارم.", text)
+    }
+
+    @Test
+    fun `all self tools are low risk and take no parameters`() {
         val all = tools()
 
-        assertEquals(setOf("self.environment", "self.capabilities"), all.keys)
+        assertEquals(setOf("self.environment", "self.capabilities", "self.tools"), all.keys)
         all.values.forEach { tool ->
             assertEquals(RiskLevel.Low, tool.risk)
             assertEquals("""{"type":"object","properties":{}}""", tool.parameters.toString())

@@ -67,7 +67,7 @@ private const val MAX_ATTACHMENT_TEXT_CHARS = 20_000
 private const val STORED_ROLE_USER = "user"
 
 /** Names of the self-inspection tools added on top of the base tool set. */
-private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities")
+private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities", "self.tools")
 
 /** Construction inputs of the cached KMP runtime; a change of any of them needs a new one. */
 private data class RuntimeKey(

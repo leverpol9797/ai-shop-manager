@@ -251,6 +251,8 @@ class KmpAgentRuntime(
      * attachment of older messages) stay flattened text, because the runtime has no public
      * history-import API; on a brand-new session the earlier history is prefixed as a transcript,
      * while later turns send only the trigger message and rely on the runtime's durable history.
+     * The transcript is capped by [TranscriptBudget] (older messages are dropped and a Persian
+     * notice is added), while the trigger message itself is never trimmed.
      *
      * Returns null when the last user message has neither text nor a mappable attachment.
      */
@@ -259,10 +261,15 @@ class KmpAgentRuntime(
         if (triggerIndex < 0) return null
         val trigger = history[triggerIndex]
         val transcriptPrefix = if (isNewSession && triggerIndex > 0) {
-            val transcript = history.subList(0, triggerIndex)
-                .filter { it.role != Role.System }
-                .joinToString("\n\n") { it.asTranscriptLine() }
-            if (transcript.isBlank()) null else "گفتگوی قبلی (فقط برای زمینه):\n$transcript\n\nپیام جدید کاربر:\n"
+            // The flattened history has no other budget on this path (ContextBudget runs in the
+            // local harness only), so cap it here. The trigger message is outside the prefix and
+            // can never be trimmed.
+            val earlier = history.subList(0, triggerIndex).filter { it.role != Role.System }
+            val budgeted = TranscriptBudget.trim(earlier)
+            if (budgeted.trimmed) {
+                logger?.i("KmpRuntime", "transcript trimmed: ${budgeted.droppedCount} older messages dropped")
+            }
+            if (budgeted.text.isBlank()) null else "گفتگوی قبلی (فقط برای زمینه):\n${budgeted.text}\n\nپیام جدید کاربر:\n"
         } else {
             null
         }
@@ -294,22 +301,6 @@ class KmpAgentRuntime(
         }
         else -> null
     }
-
-    private fun ChatMessage.asTranscriptLine(): String = when (role) {
-        Role.User -> "user: $content${attachmentNote()}"
-        Role.Assistant -> buildString {
-            append("assistant: $content")
-            if (toolCalls.isNotEmpty()) {
-                append(toolCalls.joinToString(prefix = " ", separator = " ") { "[tool ${it.name} ${it.argumentsJson}]" })
-            }
-        }
-        Role.Tool -> "tool result: $content"
-        Role.System -> "system: $content"
-    }
-
-    /** Older attachments stay flattened: only their names are kept in the transcript. */
-    private fun ChatMessage.attachmentNote(): String =
-        if (attachments.isEmpty()) "" else attachments.joinToString(prefix = " [پیوست: ", postfix = "]", separator = "، ") { it.fileName.ifBlank { it.mimeType } }
 
     private suspend fun collectTurn(handle: TurnHandle, tools: List<AgentTool>, sink: TurnSink) {
         val streamed = StringBuilder()
