@@ -163,6 +163,8 @@ class ProviderProfileRepository(
     suspend fun activate(profile: ProviderProfileEntity) {
         dao.activate(profile.id, System.currentTimeMillis())
         syncLegacy(profile)
+        // The relay is per profile: activating one makes its on/off choice the effective one.
+        settingsRepository.applyProfileRelay(profile.id)
         logger?.i("Providers", "profile activated id=${profile.id} model=${profile.model}")
     }
 

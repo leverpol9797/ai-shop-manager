@@ -43,4 +43,18 @@ class RelaySettingsTest {
         assertFalse(relaySwitchAllowed("   "))
         assertTrue(relaySwitchAllowed("https://worker.example"))
     }
+
+    @Test
+    fun `a profile keeps its own relay choice`() {
+        // Two profiles share one relay address but not the on/off decision.
+        val relay = "https://worker.example"
+        assertEquals(relay, effectiveRelayUrl(relay, profileRelayChoice(profileFlag = true, globalFlag = false)))
+        assertEquals("", effectiveRelayUrl(relay, profileRelayChoice(profileFlag = false, globalFlag = true)))
+    }
+
+    @Test
+    fun `a profile without a saved choice follows the global flag`() {
+        assertTrue(profileRelayChoice(profileFlag = null, globalFlag = true))
+        assertFalse(profileRelayChoice(profileFlag = null, globalFlag = false))
+    }
 }

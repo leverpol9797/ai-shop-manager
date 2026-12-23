@@ -52,6 +52,9 @@ data class ProvidersUi(
     val dialogKeyBusy: Boolean = false,
     val dialogKeyMessage: String? = null,
     val dialogKeyError: Boolean = false,
+    // --- relay of the open dialog (per profile) ---
+    /** Whether the profile being edited routes through the relay. */
+    val dialogRelayEnabled: Boolean = true,
     // --- model picker of the open dialog ---
     val models: List<String> = emptyList(),
     val modelsLoading: Boolean = false,
@@ -176,9 +179,14 @@ class ProvidersViewModel(
             modelQuery = "",
             modelSelection = emptySet(),
             modelDraft = emptySet(),
+            dialogRelayEnabled = true,
         )
         if (profile != null) {
             actionJob = viewModelScope.launch { refreshKeys(profile.id) }
+            viewModelScope.launch {
+                val enabled = settings.profileRelayEnabled(profile.id)
+                _ui.value = _ui.value.copy(dialogRelayEnabled = enabled)
+            }
             selectedModelsJob = viewModelScope.launch {
                 settings.selectedModels(profile.id).collect { models ->
                     _ui.value = _ui.value.copy(modelSelection = models.toSet())
@@ -242,6 +250,7 @@ class ProvidersViewModel(
             if (editing == null) {
                 val id = repository.add(cleanName, cleanUrl, cleanModel, apiKey)
                 if (id > 0) {
+                    settings.setProfileRelayEnabled(id, _ui.value.dialogRelayEnabled, isActive = false)
                     val cleanKey = SecretStore.sanitize(apiKey)
                     pendingKeys.distinct().filterNot { it == cleanKey }.forEach { repository.addKey(id, it) }
                     if (_ui.value.modelSelection.isNotEmpty()) {
@@ -386,6 +395,21 @@ class ProvidersViewModel(
                 )
             }
         }
+    }
+
+    /**
+     * Turns the relay on or off for the profile being edited. It is refused while no relay
+     * address is saved (there is nothing to route through), and it persists immediately for a
+     * saved profile; for a new one it is written when the profile is saved.
+     */
+    fun setDialogRelayEnabled(enabled: Boolean) {
+        if (enabled && !relaySwitchAllowed(_ui.value.relayUrl)) {
+            _ui.value = _ui.value.copy(dialogError = "اول آدرس رله را در بالای صفحه ذخیره کن.")
+            return
+        }
+        _ui.value = _ui.value.copy(dialogRelayEnabled = enabled, dialogError = null)
+        val profile = _ui.value.dialog ?: return
+        viewModelScope.launch { settings.setProfileRelayEnabled(profile.id, enabled, profile.isActive) }
     }
 
     fun openModelPicker() {

@@ -97,11 +97,9 @@ private fun ProvidersContent(container: AppContainer) {
                 item {
                     RelayCard(
                         relayUrl = ui.relayUrl,
-                        relayEnabled = ui.relayEnabled,
                         draft = ui.relayDraft,
                         message = ui.relayMessage,
                         onDraftChange = vm::updateRelayDraft,
-                        onEnabledChange = vm::setRelayEnabled,
                         onSave = vm::saveRelay,
                     )
                 }
@@ -171,6 +169,9 @@ private fun ProvidersContent(container: AppContainer) {
             onSelectAllModels = vm::selectAllModels,
             onClearModels = vm::clearModels,
             onSaveModels = vm::saveModelSelection,
+            relayEnabled = ui.dialogRelayEnabled,
+            relayAvailable = ui.relayUrl.isNotBlank(),
+            onRelayEnabledChange = vm::setDialogRelayEnabled,
         )
     }
 
@@ -299,6 +300,9 @@ private fun ProviderDialog(
     onSelectAllModels: () -> Unit,
     onClearModels: () -> Unit,
     onSaveModels: () -> Unit,
+    relayEnabled: Boolean,
+    relayAvailable: Boolean,
+    onRelayEnabledChange: (Boolean) -> Unit,
 ) {
     val editing = profile != null
     var name by rememberSaveable(profile?.id) { mutableStateOf(profile?.name.orEmpty()) }
@@ -352,6 +356,27 @@ private fun ProviderDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(8.dp))
+                // Per profile, not global: this profile can use the relay while another does not.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Switch(
+                        checked = relayEnabled && relayAvailable,
+                        onCheckedChange = onRelayEnabledChange,
+                        enabled = relayAvailable,
+                    )
+                    Text("استفاده از رله برای این پروفایل", style = MaterialTheme.typography.bodyMedium)
+                }
+                if (!relayAvailable) {
+                    Text(
+                        "برای فعال کردن، اول آدرس رله را در بالای همین صفحه ذخیره کن.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider()
                 Spacer(Modifier.height(8.dp))

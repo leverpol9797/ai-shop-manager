@@ -42,7 +42,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import ir.shopmanager.core.common.toPersianDigits
-import ir.shopmanager.data.local.relaySwitchAllowed
 
 /**
  * Keys section of the provider editor: saved keys masked (last four chars), one delete icon
@@ -308,14 +307,16 @@ private fun ModelListDialog(
  * the relay is off, so the switch is reversible without retyping it; saving an empty field
  * still clears the address.
  */
+/**
+ * The global relay address. The on/off switch is **not** here: it belongs to each provider
+ * profile (see the profile dialog), so one profile can use the relay while another does not.
+ */
 @Composable
 fun RelayCard(
     relayUrl: String,
-    relayEnabled: Boolean,
     draft: String,
     message: String?,
     onDraftChange: (String) -> Unit,
-    onEnabledChange: (Boolean) -> Unit,
     onSave: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
@@ -331,25 +332,11 @@ fun RelayCard(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             modifier = Modifier.fillMaxWidth(),
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // The address is not saved yet: switching on would route nowhere, so the switch
-            // waits until a URL is stored (see relaySwitchAllowed).
-            Switch(
-                checked = relayEnabled && relaySwitchAllowed(relayUrl),
-                onCheckedChange = onEnabledChange,
-                enabled = relaySwitchAllowed(relayUrl),
-            )
-            Text("استفاده از رله", style = MaterialTheme.typography.bodyMedium)
-        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = onSave) { Text("ذخیرهٔ رله") }
             if (relayUrl.isNotBlank()) {
                 Text(
-                    if (relayEnabled) "رله فعال: $relayUrl" else "رله خاموش است؛ آدرس ذخیره شده: $relayUrl",
+                    "آدرس ذخیره شده: $relayUrl",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

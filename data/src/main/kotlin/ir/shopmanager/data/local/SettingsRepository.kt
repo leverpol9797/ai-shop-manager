@@ -95,6 +95,13 @@ class SettingsRepository(private val context: Context) {
 
         /** Selected models of one profile; the value is a JSON array string. */
         fun selectedModels(profileId: Long) = stringPreferencesKey("selected_models_$profileId")
+
+        /**
+         * Whether one profile routes through the relay. The relay address stays global
+         * ([providerRelayUrl]); only the on/off decision belongs to the profile, so zenproxy can
+         * use the relay while a Google profile does not.
+         */
+        fun relayOfProfile(profileId: Long) = booleanPreferencesKey("relay_enabled_$profileId")
         val agentEnabled = booleanPreferencesKey("agent_enabled")
         val mcpServerUrl = stringPreferencesKey("mcp_server_url")
         val mcpServerName = stringPreferencesKey("mcp_server_name")
@@ -183,6 +190,26 @@ class SettingsRepository(private val context: Context) {
     fun selectedModels(profileId: Long): Flow<List<String>> = context.dataStore.data.map { p ->
         decodeModelIds(p[Keys.selectedModels(profileId)])
     }
+    /**
+     * Saves whether [profileId] uses the relay. [isActive] comes from the profile row (the
+     * active flag is Room's, not a settings key); for the active profile the effective flag the
+     * rest of the app reads is updated too, so the change takes effect immediately.
+     */
+    suspend fun setProfileRelayEnabled(profileId: Long, enabled: Boolean, isActive: Boolean) = edit {
+        it[Keys.relayOfProfile(profileId)] = enabled
+        if (isActive) it[Keys.providerRelayEnabled] = enabled
+    }
+
+    /** Whether [profileId] uses the relay; the default is the current global flag. */
+    suspend fun profileRelayEnabled(profileId: Long): Boolean = context.dataStore.data.first().let {
+        profileRelayChoice(it[Keys.relayOfProfile(profileId)], it[Keys.providerRelayEnabled] ?: true)
+    }
+
+    /** Copies the profile's relay choice into the effective flag (called on activation). */
+    suspend fun applyProfileRelay(profileId: Long) = edit {
+        it[Keys.providerRelayEnabled] = profileRelayChoice(it[Keys.relayOfProfile(profileId)], it[Keys.providerRelayEnabled] ?: true)
+    }
+
     suspend fun setDarkTheme(dark: Boolean) = edit { it[Keys.darkTheme] = dark }
     suspend fun setAgentEnabled(enabled: Boolean) = edit { it[Keys.agentEnabled] = enabled }
     suspend fun setTerminalEnabled(enabled: Boolean) = edit { it[Keys.terminalEnabled] = enabled }
@@ -238,6 +265,12 @@ fun decodeModelIds(raw: String?): List<String> {
  */
 fun effectiveRelayUrl(relayUrl: String, enabled: Boolean): String =
     if (enabled) relayUrl.trim() else ""
+
+/**
+ * The relay decision of one profile: its own saved choice, or the global flag when the profile
+ * has none yet (a profile created before the switch moved here keeps the old behavior).
+ */
+fun profileRelayChoice(profileFlag: Boolean?, globalFlag: Boolean): Boolean = profileFlag ?: globalFlag
 
 /**
  * Whether the «استفاده از رله» switch may be turned on: with no saved address there is nothing
