@@ -106,8 +106,10 @@ private class RunningTurn(
     var streaming: String = ""
     /** Messages the runtime added to [history]; logged as a count at the end. */
     var producedMessages: Int = 0
-    /** Something visible (text, a tool card or an error) came out of this turn. */
+    /** Assistant text or an error came out of this turn (a tool card is tracked apart). */
     var visibleOutput: Boolean = false
+    /** At least one tool card was added or updated during this turn. */
+    var toolCardSeen: Boolean = false
     /** Set when its conversation is deleted: the turn must not re-create the deleted rows. */
     var abandoned: Boolean = false
 }
@@ -787,12 +789,12 @@ class ChatViewModel(
                     }
                     is TurnUpdate.ToolStarted -> {
                         flushTurnStreaming(turn)
-                        turn.visibleOutput = true
+                        turn.toolCardSeen = true
                         openToolCards.addLast(addTurnToolCard(turn, ChatItem.ToolCall(update.name, update.argsSummary, ToolStatus.Running)))
                     }
                     is TurnUpdate.ToolFinished -> {
                         val index = openToolCards.removeFirstOrNull()
-                        turn.visibleOutput = true
+                        turn.toolCardSeen = true
                         updateTurnToolCard(turn, index, ChatItem.ToolCall(update.name, update.summary, if (update.ok) ToolStatus.Ok else ToolStatus.Error, update.result))
                     }
                     is TurnUpdate.Failed -> {
@@ -861,7 +863,7 @@ class ChatViewModel(
             // and no error at all; a notice is not an error, the turn itself did not fail.
             TurnCompletionRules.emptyTurnNotice(
                 hasVisibleText = turn.visibleOutput,
-                hasToolCard = openToolCards.isNotEmpty(),
+                hasToolCard = turn.toolCardSeen,
                 hasError = false,
             )?.let { notice -> appendTurnItem(turn, ChatItem.Info(notice)) }
             // The result is saved by the finally (it must happen even when the turn is stopped
