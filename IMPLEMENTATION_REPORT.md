@@ -15,9 +15,10 @@ documentation set. It states what was verified and how, and what was not.
 | Empty turn | A completed turn with no text, no tool card and no error now appends a Persian notice with a retry hint instead of showing nothing. | `TurnCompletionRulesTest` (12 tests). |
 | Modules | `ModuleSdk` (manifest, lifecycle, context, event bus, Semver) and `ModuleRegistry` (dependency order, cycles, version checks, health, failure isolation, rollback, enable/disable) plus `PluginModuleAdapter`. | `ModuleRegistryTest` (30 tests) compiled against the real `ToolRegistry`, `ToolManifest`, plugin API and `Outcome`. |
 | Log tools | `logs.search`, `logs.recent`, `logs.errors` (Low) and `logs.clear` (Medium, approval-gated) over the in-app log table. | `LogToolsTest` (9 tests); wired in `ChatViewModel` through `AgentToolServices.logReader`. |
+| Resource tool | `system.resource_usage`: device and app memory, heap, storage and low-memory pressure from `ActivityManager`/`StatFs`/`Runtime` - only what Android exposes without root. | `ResourceUsageToolsTest` (7 tests); wired through `AgentToolServices.usageProvider`. |
 | Docs | `ARCHITECTURE_AUDIT.md`, `ARCHITECTURE.md`, `MODULE_SDK.md`, `PLUGIN_SDK.md`, `PROVIDER_SDK.md`, `GATEWAY_ADAPTER_SDK.md`, `AGENT_DEVELOPMENT_WORKFLOW.md`, `SECURITY.md`, this report. | - |
 
-The test suite is now **62 classes / 616 test methods** (`app/src/test`). The last CI run
+The test suite is now **63 classes / 623 test methods** (`app/src/test`). The last CI run
 that executed `:app:testDebugUnitTest` passed (`51276831657`, commit `5733ad7`).
 
 ## How it was verified
@@ -51,7 +52,7 @@ self-development of modules by the agent. What exists is described honestly belo
 | Gateway adapters (Telegram/Bale/Rubika) | **Not implemented.** The design is in `GATEWAY_ADAPTER_SDK.md`; there is no adapter code. |
 | WooCommerce as an independent module | **Partial.** The Woo clients live in `data/woo` behind interfaces (`WooStore`, `WooStoreWriter`), but it is not a module with its own lifecycle. |
 | Centralised logging with agent tools | **Implemented** for the in-app table (`logs.*`); no log export/clear UI changes beyond the existing logs screen. |
-| System access tools (`system.status`, restart/reload modules, resource usage) | **Partial.** `self.environment`/`self.tools` and module `update`/`rollback` exist; a resource-usage tool is limited on Android to what `ActivityManager`/`StatFs` expose. |
+| System access tools (`system.status`, restart/reload modules, resource usage) | **Partial.** `self.environment`/`self.tools`, `system.resource_usage` and module `update`/`rollback` exist; CPU and per-process RAM are not readable on Android without root, and there is no single `system.status` tool yet. |
 | Dual Android + Ubuntu VPS mode | **Not implemented.** The app is Android-only; `agent`/`data`/`core` are plain JVM code, which is the shape server mode would reuse. |
 | Agent self-development | **Partial.** The agent has workspace/patch/shell tools and logs; it cannot install modules dynamically. |
 | Acceptance tests TEST 1-10 | **Not delivered as a separate suite.** The behaviours they target are covered by the unit tests listed above; anything that needs a device (see below) is not covered. |
