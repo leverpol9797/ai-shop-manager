@@ -1,6 +1,5 @@
 package ir.shopmanager.data.local
 
-import ir.shopmanager.agent.runtime.AttachmentInputRules
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -20,9 +19,11 @@ class ImageCompressionPolicyTest {
             ImageCompressionPolicy.MODEL_IMAGE_MAX_BYTES - ImageCompressionPolicy.SAFETY_MARGIN_BYTES,
             ImageCompressionPolicy.DEFAULT_TARGET_BYTES,
         )
-        // The target must stay under the runtime's own cap, with margin to spare.
-        assertEquals(ImageCompressionPolicy.MODEL_IMAGE_MAX_BYTES, AttachmentInputRules.MAX_MODEL_IMAGE_BYTES.toLong())
-        assertTrue(ImageCompressionPolicy.DEFAULT_TARGET_BYTES < AttachmentInputRules.MAX_MODEL_IMAGE_BYTES)
+        // The target must stay under the runtime's own cap (4 MiB, pinned here as a literal
+        // because :data must not depend on :agent to read its constant), with margin to spare.
+        val runtimeCap = 4L * 1024 * 1024
+        assertEquals(ImageCompressionPolicy.MODEL_IMAGE_MAX_BYTES, runtimeCap)
+        assertTrue(ImageCompressionPolicy.DEFAULT_TARGET_BYTES < runtimeCap)
     }
 
     @Test

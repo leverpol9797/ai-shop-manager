@@ -81,7 +81,7 @@ class ProviderProfileRepository(
     // ---- multiple API keys per profile (round-robin failover) ----
 
     /**
-     * All keys of [profileId] in order, ready for [ir.shopmanager.agent.KeyRotator].
+     * All keys of [profileId] in order, ready for key rotation.
      * The legacy single key (`provider_key_<id>`) comes first when present, then the numbered
      * slots in index order. Blank entries are skipped and duplicates removed.
      */

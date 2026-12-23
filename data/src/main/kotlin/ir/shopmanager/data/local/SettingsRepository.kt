@@ -232,7 +232,7 @@ fun decodeModelIds(raw: String?): List<String> {
 
 /**
  * The relay actually handed to the model client: the saved URL only while the relay is on,
- * otherwise blank, which makes [ir.shopmanager.agent.OpenAiCompatibleClient.endpointFor] fall
+ * otherwise blank, which makes the provider client endpoint resolution fall
  * back to the provider base URL. The stored URL is never cleared by turning the relay off, so
  * the switch is reversible without retyping the address. Pure so it can be unit-tested.
  */
