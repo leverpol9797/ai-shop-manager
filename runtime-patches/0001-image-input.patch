@@ -1,5 +1,5 @@
 diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt
-index 26291c8..8fcc4b8 100644
+index 26291c8..f0cb90b 100644
 --- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt
 +++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt
 @@ -20,7 +20,9 @@ import cc.noharry.agent.store.CreateTreeResult
@@ -12,7 +12,7 @@ index 26291c8..8fcc4b8 100644
  import cc.noharry.agent.store.SessionSummaryRecord
  import cc.noharry.agent.store.StoredEvent
  import cc.noharry.agent.store.StreamId
-@@ -172,7 +174,20 @@ internal class SessionDirectory(
+@@ -172,7 +174,22 @@ internal class SessionDirectory(
              add(SessionEventCodec.encode(targetStream, KernelEvent.SessionForked(sourceId, atTurnId), recordedAtEpochMillis = now, redactor = redactor))
              prefix.forEach { ev -> add(PendingEvent(targetStream, ev.type, ev.payloadJson, ev.turnId, ev.spanId, ev.recordedAtEpochMillis)) }
          }
@@ -20,21 +20,23 @@ index 26291c8..8fcc4b8 100644
 +        // Input images of the copied turns are blobs of the source stream; the fork gets its own
 +        // copies so its history still resolves them (TurnStarted names them by content address).
 +        val sourceStream = StreamId.forSession(sourceId)
-+        val forkedObjects = prefix.asSequence()
-+            .map(SessionEventCodec::decode)
-+            .filterIsInstance<KernelEvent.TurnStarted>()
-+            .flatMap { it.images.asSequence() }
-+            .distinctBy { it.sha256 }
-+            .mapNotNull { ref ->
-+                val bytes = store.readObject(source.treeId, sourceStream, ObjectId(ref.sha256)) ?: return@mapNotNull null
-+                PendingObject.Inline(ObjectId(ref.sha256), targetStream, ref.mediaType, bytes)
++        // readObject suspends, so the sequence is walked with a plain loop instead of a lazy chain.
++        val forkedObjects = buildList {
++            val seen = hashSetOf<String>()
++            for (ev in prefix) {
++                val started = SessionEventCodec.decode(ev) as? KernelEvent.TurnStarted ?: continue
++                for (ref in started.images) {
++                    if (!seen.add(ref.sha256)) continue
++                    val bytes = store.readObject(source.treeId, sourceStream, ObjectId(ref.sha256)) ?: continue
++                    add(PendingObject.Inline(ObjectId(ref.sha256), targetStream, ref.mediaType, bytes))
++                }
 +            }
-+            .toList()
++        }
 +        val commit = coordinator.commit(newTreeId, TreeCommitRequest(OperationId("fork:${newId.value}:$now"), durability = DurabilityMode.BARRIER_SYNC, events = copied, objects = forkedObjects))
          requireCommitted(commit, "forkSession(${newId.value})")
          return toSummary(resolveSummaryRecord(newId), forkGenesis)
      }
-@@ -279,8 +294,14 @@ internal class SessionDirectory(
+@@ -279,8 +296,20 @@ internal class SessionDirectory(
  
      suspend fun project(id: SessionId): ProjectedSession {
          val record = resolveSummaryRecord(id)
@@ -44,10 +46,16 @@ index 26291c8..8fcc4b8 100644
 +        val events = store.loadEvents(record.treeId, stream)
 +        // Input images are blobs of the session stream named by the turn's start event; the
 +        // projector cannot read the store, so the bytes are resolved here, one read per image.
++        // The projector is synchronous, so every image is resolved (once) before it runs.
 +        val cache = hashMapOf<String, ByteArray?>()
-+        return SessionProjector.project(record, events, redactor) { ref ->
-+            cache.getOrPut(ref.sha256) { store.readObject(record.treeId, stream, ObjectId(ref.sha256)) }
++        for (stored in events) {
++            val started = SessionEventCodec.decode(stored) as? KernelEvent.TurnStarted ?: continue
++            for (ref in started.images) {
++                if (cache.containsKey(ref.sha256)) continue
++                cache[ref.sha256] = store.readObject(record.treeId, stream, ObjectId(ref.sha256))
++            }
 +        }
++        return SessionProjector.project(record, events, redactor) { ref -> cache[ref.sha256] }
      }
  
      suspend fun snapshot(id: SessionId): SessionSnapshot = project(id).toSnapshot()
