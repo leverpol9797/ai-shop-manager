@@ -391,6 +391,9 @@ class KmpAgentRuntime(
                         model = model,
                         baseUrl = baseUrl,
                         stream = true,
+                        // OkHttp with connection retries on: a stale keep-alive connection to a
+                        // local relay otherwise fails the turn instantly (see the class KDoc).
+                        transport = RetryingHttpTransport(),
                     ),
                     // The subagent tools are not registered here: they are turn-scoped (see
                     // runTurnLocked) because their approval risk depends on the app tool list of
