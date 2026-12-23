@@ -244,20 +244,20 @@ data class InventoryLedgerEntry(
 @Dao
 interface InventoryLedgerDao : InventoryLedgerStore {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insert(entry: InventoryLedgerEntry): Long
+    override suspend fun insert(entry: InventoryLedgerEntry): Long
 
     @Query("SELECT * FROM inventory_ledger ORDER BY createdAt DESC, id DESC LIMIT :limit")
     override fun recent(limit: Int): Flow<List<InventoryLedgerEntry>>
 
     @Query("SELECT * FROM inventory_ledger WHERE sku = :sku ORDER BY createdAt DESC, id DESC")
-    suspend fun bySku(sku: String): List<InventoryLedgerEntry>
+    override suspend fun bySku(sku: String): List<InventoryLedgerEntry>
 
     /** All rows of one product, oldest first, so reconciliation can replay the deltas. */
     @Query("SELECT * FROM inventory_ledger WHERE productId = :productId ORDER BY createdAt ASC, id ASC")
-    suspend fun byProduct(productId: Long): List<InventoryLedgerEntry>
+    override suspend fun byProduct(productId: Long): List<InventoryLedgerEntry>
 
     @Query("SELECT COALESCE(SUM(delta), 0) FROM inventory_ledger WHERE productId = :productId")
-    suspend fun sumDelta(productId: Long): Int
+    override suspend fun sumDelta(productId: Long): Int
 }
 
 @Database(
