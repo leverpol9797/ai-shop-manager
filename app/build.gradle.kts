@@ -61,6 +61,7 @@ dependencies {
     // Internal modules, one per architectural layer (see settings.gradle.kts).
     implementation(project(":core"))
     implementation(project(":data"))
+    implementation(project(":agent"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.tooling.preview)

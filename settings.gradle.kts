@@ -22,3 +22,4 @@ rootProject.name = "ai-shop-manager"
 include(":app")
 include(":core")
 include(":data")
+include(":agent")

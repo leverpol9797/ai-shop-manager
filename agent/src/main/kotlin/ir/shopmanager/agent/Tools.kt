@@ -1,6 +1,5 @@
 package ir.shopmanager.agent
 
-import ir.shopmanager.AppContainer
 import ir.shopmanager.data.woo.WooStore
 import ir.shopmanager.agent.net.HttpFetchTool
 import ir.shopmanager.agent.net.JsonTool
