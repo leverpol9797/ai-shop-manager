@@ -124,7 +124,13 @@ class AgentLoop(
     private val tools: List<AgentTool>,
     private val maxSteps: Int = 6,
 ) {
-    data class Config(val baseUrl: String, val apiKey: String, val model: String)
+    data class Config(
+        val baseUrl: String,
+        val apiKey: String,
+        val model: String,
+        /** Effective relay host; blank keeps [baseUrl] (see OpenAiCompatibleClient.chat). */
+        val relayUrl: String = "",
+    )
 
     /** Streams events; tool execution is reported as text lines for the chat UI. */
     suspend fun run(
@@ -139,7 +145,7 @@ class AgentLoop(
             val messages = listOf(ChatMessage(Role.System, systemPrompt)) + history
             var assistant: ChatMessage? = null
             var failed = false
-            provider.chat(config.baseUrl, config.apiKey, config.model, messages, specs).collect { ev ->
+            provider.chat(config.baseUrl, config.apiKey, config.model, messages, specs, relayUrl = config.relayUrl).collect { ev ->
                 when (ev) {
                     is ProviderEvent.TextDelta -> onEvent(ev)
                     is ProviderEvent.Failed -> { onEvent(ev); failed = true }

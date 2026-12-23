@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -37,6 +38,12 @@ data class ShopSettings(
      * stays in [ir.shopmanager.data.secure.SecretStore] and is sent in the Authorization header.
      */
     val relayUrl: String = "",
+    /**
+     * Whether the relay in [relayUrl] is used. The URL is kept while the relay is off, so the
+     * switch can turn it back on without retyping the address. Default true: a URL saved before
+     * this flag existed keeps routing through the relay, as it did before.
+     */
+    val relayEnabled: Boolean = true,
     val darkTheme: Boolean = false,
     val agentEnabled: Boolean = true,
     val mcpServerUrl: String = "",
@@ -83,6 +90,7 @@ class SettingsRepository(private val context: Context) {
         val providerBaseUrl = stringPreferencesKey("provider_base_url")
         val providerModel = stringPreferencesKey("provider_model")
         val providerRelayUrl = stringPreferencesKey("provider_relay_url")
+        val providerRelayEnabled = booleanPreferencesKey("provider_relay_enabled")
         val darkTheme = booleanPreferencesKey("dark_theme")
 
         /** Selected models of one profile; the value is a JSON array string. */
@@ -108,6 +116,7 @@ class SettingsRepository(private val context: Context) {
             providerBaseUrl = p[Keys.providerBaseUrl] ?: "https://api.openai.com/v1",
             providerModel = p[Keys.providerModel] ?: "gpt-4o-mini",
             relayUrl = p[Keys.providerRelayUrl] ?: "",
+            relayEnabled = p[Keys.providerRelayEnabled] ?: true,
             darkTheme = p[Keys.darkTheme] ?: false,
             agentEnabled = p[Keys.agentEnabled] ?: true,
             mcpServerUrl = p[Keys.mcpServerUrl] ?: "",
@@ -143,6 +152,20 @@ class SettingsRepository(private val context: Context) {
     suspend fun setRelay(url: String) = edit {
         val clean = url.trim()
         if (clean.isEmpty()) it.remove(Keys.providerRelayUrl) else it[Keys.providerRelayUrl] = clean
+    }
+
+    /**
+     * Turns the relay on or off without touching its address: the URL stays stored, and
+     * [effectiveRelayUrl] decides whether requests use it.
+     */
+    suspend fun setRelayEnabled(enabled: Boolean) = edit { it[Keys.providerRelayEnabled] = enabled }
+
+    /**
+     * One read of the current relay for code that has no settings flow at hand (a one-shot
+     * model-list fetch or connection test).
+     */
+    suspend fun relayUrlNow(): String = context.dataStore.data.first().let {
+        effectiveRelayUrl(it[Keys.providerRelayUrl] ?: "", it[Keys.providerRelayEnabled] ?: true)
     }
 
     /**
@@ -206,3 +229,18 @@ fun decodeModelIds(raw: String?): List<String> {
     }.getOrNull() ?: return emptyList()
     return normalizeModelIds(parsed)
 }
+
+/**
+ * The relay actually handed to the model client: the saved URL only while the relay is on,
+ * otherwise blank, which makes [ir.shopmanager.agent.OpenAiCompatibleClient.endpointFor] fall
+ * back to the provider base URL. The stored URL is never cleared by turning the relay off, so
+ * the switch is reversible without retyping the address. Pure so it can be unit-tested.
+ */
+fun effectiveRelayUrl(relayUrl: String, enabled: Boolean): String =
+    if (enabled) relayUrl.trim() else ""
+
+/**
+ * Whether the «استفاده از رله» switch may be turned on: with no saved address there is nothing
+ * to route through, so the switch stays disabled until the user saves a URL.
+ */
+fun relaySwitchAllowed(relayUrl: String): Boolean = relayUrl.isNotBlank()

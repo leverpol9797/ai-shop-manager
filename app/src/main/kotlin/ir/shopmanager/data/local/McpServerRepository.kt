@@ -1,28 +1,23 @@
 package ir.shopmanager.data.local
 
-import ir.shopmanager.agent.mcp.McpAgentTools
-import ir.shopmanager.agent.mcp.McpClient
-import ir.shopmanager.agent.mcp.McpServerInfo
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.Outcome
 import ir.shopmanager.data.secure.SecretStore
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
 
 /**
  * CRUD over the registered MCP servers plus connection checks.
  *
  * Row data (name, URL, header NAME, status) lives in Room; the header VALUE is a secret and is
  * kept only in [SecretStore] under `mcp_header_<id>`. Every network call builds a fresh
- * [McpClient] and closes it afterwards so a failed server never leaks a connection.
+ * connection through [connections] and closes it afterwards so a failed server never leaks one.
  */
 class McpServerRepository(
     private val dao: McpServerDao,
     private val secretStore: SecretStore,
     private val logger: AppLogger? = null,
-    /** The live settings flow; the MCP client limits of each connection are read from it. */
-    private val settings: Flow<ShopSettings> = flowOf(ShopSettings()),
+    /** Builds the short-lived connection; the agent layer supplies the real MCP client. */
+    private val connections: McpConnectionFactory,
 ) {
     val servers: Flow<List<McpServerEntity>> = dao.observeAll()
 
@@ -75,20 +70,17 @@ class McpServerRepository(
     }
 
     /** Handshake only. The result is written back to the row as lastStatus. */
-    suspend fun testConnection(server: McpServerEntity): Outcome<McpServerInfo> =
+    suspend fun testConnection(server: McpServerEntity): Outcome<McpServerSummary> =
         withClient(server) { client -> client.initialize() }.also { result ->
             dao.updateStatus(server.id, if (result is Outcome.Ok) STATUS_OK else STATUS_ERROR, server.lastToolCount)
         }
 
-    /** Handshake + tools/list, wrapped by [McpAgentTools]. Updates lastStatus and lastToolCount. */
+    /** Handshake + tools/list. Updates lastStatus and lastToolCount. */
     suspend fun loadTools(server: McpServerEntity): Outcome<List<String>> {
         val result: Outcome<List<String>> = withClient(server) { client ->
             when (val init = client.initialize()) {
                 is Outcome.Err -> init
-                is Outcome.Ok -> when (val loaded = McpAgentTools(client, serverId(server)).load()) {
-                    is Outcome.Err -> loaded
-                    is Outcome.Ok -> Outcome.Ok(loaded.value.map { it.name })
-                }
+                is Outcome.Ok -> Outcome.Ok(client.toolNames())
             }
         }
         dao.updateStatus(
@@ -99,21 +91,11 @@ class McpServerRepository(
         return result
     }
 
-    /** Builds the client (with the Keystore header, if any), runs [block], always closes. */
-    private suspend fun <T> withClient(server: McpServerEntity, block: suspend (McpClient) -> Outcome<T>): Outcome<T> {
+    /** Builds the connection (with the Keystore header, if any), runs [block], always closes. */
+    private suspend fun <T> withClient(server: McpServerEntity, block: suspend (McpConnection) -> Outcome<T>): Outcome<T> {
         val headerName = server.headerName?.takeIf { it.isNotBlank() }
         val headerValue = headerName?.let { secretStore.get(headerKey(server.id)) }
-        // One snapshot per client: the limits are fixed for the lifetime of this connection.
-        val limits = settings.first()
-        val client = McpClient(
-            baseUrl = server.url,
-            headers = {
-                if (headerName != null && !headerValue.isNullOrBlank()) mapOf(headerName to headerValue) else emptyMap()
-            },
-            logger = logger,
-            maxPages = limits.mcpMaxPages,
-            maxSseLines = limits.mcpMaxSseLines,
-        )
+        val client = connections.connect(server, headerValue)
         return try {
             block(client)
         } finally {

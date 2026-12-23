@@ -18,6 +18,7 @@ import ir.shopmanager.agent.PendingApproval
 import ir.shopmanager.agent.ProviderErrors
 import ir.shopmanager.agent.Role
 import ir.shopmanager.agent.approval.ApprovalManager
+import ir.shopmanager.agent.AgentToolServices
 import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.self.AppEnvironment
@@ -38,6 +39,7 @@ import ir.shopmanager.data.local.ImageCompressionPolicy
 import ir.shopmanager.data.local.ImageCompressor
 import ir.shopmanager.data.local.AttachmentRef
 import ir.shopmanager.data.local.ShopSettings
+import ir.shopmanager.data.local.effectiveRelayUrl
 import ir.shopmanager.data.secure.SecretStore
 import ir.shopmanager.core.common.Outcome
 import kotlinx.coroutines.CoroutineStart
@@ -45,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -71,10 +74,12 @@ private data class RuntimeKey(
     val baseUrl: String,
     val model: String,
     val apiKey: String,
+    /** Effective relay (blank when off); part of the key so toggling it rebuilds the runtime. */
+    val relayUrl: String = "",
 ) {
     /** Never prints the key: this object may end up in a log line. */
     override fun toString(): String =
-        "RuntimeKey(sessionId=$sessionId, baseUrl=$baseUrl, model=$model, apiKey=***)"
+        "RuntimeKey(sessionId=$sessionId, baseUrl=$baseUrl, model=$model, relayUrl=$relayUrl, apiKey=***)"
 }
 
 /**
@@ -178,9 +183,13 @@ class ChatViewModel(
     fun onSettingsChanged(newSettings: ShopSettings) {
         val previous = settings
         settings = newSettings
-        // The runtime is the only engine now; a change of endpoint/model recreates it on the
-        // next turn through RuntimeKey. A running turn owns its runtime until it finishes.
-        if (newSettings.providerBaseUrl != lastModelsBaseUrl) fetchModels()
+        // The runtime is the only engine now; a change of endpoint/model/relay recreates it on
+        // the next turn through RuntimeKey. A running turn owns its runtime until it finishes.
+        if (newSettings.providerBaseUrl != lastModelsBaseUrl ||
+            effectiveRelayUrl(newSettings.relayUrl, newSettings.relayEnabled) != lastModelsRelay
+        ) {
+            fetchModels()
+        }
         // Profile/terminal changes alter the offered tool set; keeping the badge stale until the
         // next send would make it disagree with what the agent actually has.
         if (newSettings.agentProfile != previous.agentProfile ||
@@ -263,6 +272,8 @@ class ChatViewModel(
 
     private var enabledMcpServers: List<McpServerEntity> = emptyList()
     private var lastModelsBaseUrl: String? = null
+    /** Effective relay of the last model-list fetch; a toggle refetches the list. */
+    private var lastModelsRelay: String? = null
     /** MCP tools of the last turn, reused when only the badge is recomputed (no reconnecting). */
     private var lastExtraTools: List<AgentTool> = emptyList()
 
@@ -385,16 +396,21 @@ class ChatViewModel(
 
     fun fetchModels() {
         val baseUrl = settings.providerBaseUrl
-        val host = runCatching { (if (baseUrl.startsWith("http")) baseUrl.trim() else "https://${baseUrl.trim()}").toHttpUrl().host }.getOrNull()
+        val relayUrl = effectiveRelayUrl(settings.relayUrl, settings.relayEnabled)
+        val host = runCatching {
+            val shown = relayUrl.ifBlank { baseUrl }
+            (if (shown.startsWith("http")) shown.trim() else "https://${shown.trim()}").toHttpUrl().host
+        }.getOrNull()
         _ui.value = _ui.value.copy(modelsHost = host)
         val apiKey = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
         lastModelsBaseUrl = baseUrl
+        lastModelsRelay = relayUrl
         if (apiKey.isBlank()) {
             _ui.value = _ui.value.copy(availableModels = emptyList(), modelsError = "کلید سرویس مدل ثبت نشده است.")
             return
         }
         viewModelScope.launch {
-            when (val r = OpenAiCompatibleClient(container.logger).listModels(baseUrl, apiKey)) {
+            when (val r = OpenAiCompatibleClient(container.logger).listModels(baseUrl, apiKey, relayUrl = relayUrl)) {
                 is ir.shopmanager.core.common.Outcome.Ok ->
                     _ui.value = _ui.value.copy(availableModels = r.value, modelsError = null)
                 is ir.shopmanager.core.common.Outcome.Err ->
@@ -800,6 +816,7 @@ class ChatViewModel(
                     }
                 }
             }
+            val relayUrl = effectiveRelayUrl(settings.relayUrl, settings.relayEnabled)
             val request = TurnRequest(
                 baseUrl = settings.providerBaseUrl,
                 apiKey = apiKey,
@@ -808,12 +825,13 @@ class ChatViewModel(
                 systemPrompt = systemPrompt,
                 tools = tools,
                 maxSteps = settings.agentMaxSteps,
+                relayUrl = relayUrl,
             )
             // The KMP Agent Runtime is the only engine: the local harness is no longer selectable.
             // One runtime per conversation (not per turn): its durable session keeps the
             // history, so later turns send only the new message instead of the whole
-            // transcript. A different session, base URL, model or key replaces it.
-            val runtime = runtimeFor(RuntimeKey(turn.sessionId, settings.providerBaseUrl, turn.model, apiKey), auditRecorder)
+            // transcript. A different session, base URL, model, relay or key replaces it.
+            val runtime = runtimeFor(RuntimeKey(turn.sessionId, settings.providerBaseUrl, turn.model, apiKey, relayUrl), auditRecorder)
             try {
                 // The gate and the turn tag travel with the call: the runtime instance is shared
                 // by the turns of this conversation and another conversation runs its own.
@@ -910,6 +928,7 @@ class ChatViewModel(
             apiKeyProvider = { key.apiKey },
             baseUrl = key.baseUrl,
             model = key.model,
+            relayUrl = key.relayUrl,
             logger = container.logger,
             recorder = recorder,
             transcriptMaxChars = settings.transcriptMaxChars,
@@ -996,8 +1015,17 @@ class ChatViewModel(
      */
     private fun buildTools(extra: List<AgentTool>, apiKey: String): List<AgentTool> {
         val profile = AgentProfile.fromId(settings.agentProfile)
+        // The agent layer takes this contract, not the app container (see AgentToolServices).
+        val services = object : AgentToolServices {
+            override val logger get() = container.logger
+            override val toolRegistry get() = container.toolRegistry
+            override val inventoryLedger get() = container.inventoryLedger
+            override suspend fun recentAudit(limit: Int) = container.database.auditDao().recent(limit).first()
+            override fun wooStore(url: String) = container.wooStore(url)
+            override fun wooWriter(url: String) = container.wooWriter(url)
+        }
         fun base() = buildAgentTools(
-            container = container,
+            services = services,
             storeUrl = settings.storeUrl,
             currency = settings.currency,
             terminalEnabled = settings.terminalEnabled,
@@ -1010,7 +1038,7 @@ class ChatViewModel(
         )
         val baseToolNames = base().map { it.name }
         return buildAgentTools(
-            container = container,
+            services = services,
             storeUrl = settings.storeUrl,
             currency = settings.currency,
             terminalEnabled = settings.terminalEnabled,
@@ -1033,7 +1061,10 @@ class ChatViewModel(
                 toolNames = baseToolNames + SELF_TOOL_NAMES,
                 // The KMP runtime is the only engine; the stored engine id is no longer read.
                 runtimeEngine = "kmp",
-                providerBaseUrl = settings.providerBaseUrl,
+                // The self-report names the endpoint requests really go to: the relay while it
+                // is on, otherwise the profile's own base URL.
+                providerBaseUrl = effectiveRelayUrl(settings.relayUrl, settings.relayEnabled)
+                    .ifBlank { settings.providerBaseUrl },
                 modelName = _selectedModel.value,
             ),
         )

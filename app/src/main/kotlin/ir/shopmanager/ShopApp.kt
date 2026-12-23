@@ -16,6 +16,8 @@ import ir.shopmanager.data.woo.WooStore
 import ir.shopmanager.data.woo.WooWriteClient
 import ir.shopmanager.data.woo.WooStoreWriter
 import ir.shopmanager.agent.session.SessionStore
+import ir.shopmanager.agent.mcp.McpClient
+import ir.shopmanager.agent.OpenAiCompatibleClient
 import ir.shopmanager.agent.plugin.FilePluginStorage
 import ir.shopmanager.agent.plugin.PluginDiscovery
 import ir.shopmanager.agent.plugin.samples.ShopReportPlugin
@@ -66,12 +68,36 @@ class AppContainer(private val context: Context) {
 
     /** MCP server registry (Room rows) with header secrets in the Keystore. */
     val mcpServerRepository: McpServerRepository by lazy {
-        McpServerRepository(database.mcpServerDao(), secretStore, logger, settingsRepository.settings)
+        McpServerRepository(
+            dao = database.mcpServerDao(),
+            secretStore = secretStore,
+            logger = logger,
+            // The client lives in the agent layer; the data layer only sees its contract.
+            connections = { server, headerValue ->
+                val headerName = server.headerName?.takeIf { it.isNotBlank() }
+                McpClient(
+                    baseUrl = server.url,
+                    headers = {
+                        if (headerName != null && !headerValue.isNullOrBlank()) mapOf(headerName to headerValue) else emptyMap()
+                    },
+                    logger = logger,
+                )
+            },
+        )
     }
 
     /** Saved model-service profiles; one is active and mirrors into settings + the legacy key slot. */
     val providerProfileRepository: ProviderProfileRepository by lazy {
-        ProviderProfileRepository(database.providerProfileDao(), secretStore, settingsRepository, logger)
+        ProviderProfileRepository(
+            dao = database.providerProfileDao(),
+            secretStore = secretStore,
+            settingsRepository = settingsRepository,
+            logger = logger,
+            // The provider client lives in the agent layer; the data layer gets only this function.
+            listModels = { baseUrl, keys, relay ->
+                OpenAiCompatibleClient(logger).listModels(baseUrl, keys, relayUrl = relay)
+            },
+        )
     }
 
     /**

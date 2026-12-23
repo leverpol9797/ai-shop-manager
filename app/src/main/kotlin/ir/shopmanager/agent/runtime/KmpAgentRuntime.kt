@@ -92,6 +92,13 @@ class KmpAgentRuntime(
     private val apiKeyProvider: () -> String,
     private val baseUrl: String,
     private val model: String,
+    /**
+     * Effective relay host (already blank when the relay is disabled, see
+     * [ir.shopmanager.data.local.effectiveRelayUrl]). The runtime model client is built
+     * with the relay as its base URL and asks the relay for the same `/chat/completions` path,
+     * so the provider key in the Authorization header is unchanged.
+     */
+    private val relayUrl: String = "",
     private val logger: AppLogger? = null,
     /** Audit sink for tool calls the runtime dispatches; null keeps the adapter silent. */
     private val recorder: AuditRecorder? = null,
@@ -399,7 +406,7 @@ class KmpAgentRuntime(
                     modelClient = OpenAiModelClient(
                         apiKeyProvider = apiKeyProvider,
                         model = model,
-                        baseUrl = baseUrl,
+                        baseUrl = relayUrl.ifBlank { baseUrl },
                         stream = true,
                         // OkHttp with connection retries on: a stale keep-alive connection to a
                         // local relay otherwise fails the turn instantly (see the class KDoc).

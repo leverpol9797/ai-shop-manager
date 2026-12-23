@@ -1,6 +1,5 @@
 package ir.shopmanager.data.local
 
-import ir.shopmanager.agent.OpenAiCompatibleClient
 import ir.shopmanager.core.common.AppError
 import ir.shopmanager.core.common.AppLogger
 import ir.shopmanager.core.common.Outcome
@@ -17,13 +16,20 @@ import kotlinx.coroutines.flow.Flow
  * Activating a profile writes its endpoint/model into [SettingsRepository] and copies its
  * first key into the legacy [SecretStore.PROVIDER_API_KEY] slot, so the chat, dashboard and
  * agent code keep working unchanged.
+ *
+ * [listModels] is injected by the composition root: it is the provider client's model list, and
+ * the data layer must not depend on the agent layer that implements it.
  */
 class ProviderProfileRepository(
     private val dao: ProviderProfileDao,
     private val secretStore: SecretStore,
     private val settingsRepository: SettingsRepository,
     private val logger: AppLogger? = null,
-    private val client: OpenAiCompatibleClient? = null,
+    /**
+     * Lists the models of an endpoint with the given keys and relay, or null when the caller
+     * did not provide one (the profile is then reported as untestable).
+     */
+    private val listModels: (suspend (baseUrl: String, keys: List<String>, relayUrl: String) -> Outcome<List<String>>)? = null,
 ) {
     val profiles: Flow<List<ProviderProfileEntity>> = dao.observeAll()
 
@@ -161,15 +167,16 @@ class ProviderProfileRepository(
     }
 
     /**
-     * Fetches the model list of a profile with [OpenAiCompatibleClient.listModels] and stores
-     * the result on the row as lastStatus. A profile without a saved key is reported as an error.
+     * Fetches the model list of a profile and stores the result on the row as lastStatus.
+     * A profile without a saved key, or a repository built without a model lister, is an error.
      */
     suspend fun test(profile: ProviderProfileEntity): Outcome<List<String>> {
         val keys = keysOf(profile.id)
-        val result = if (keys.isEmpty()) {
-            Outcome.Err(AppError.Unauthorized("کلید API این پروفایل ثبت نشده است."))
-        } else {
-            (client ?: OpenAiCompatibleClient(logger)).listModels(profile.baseUrl, keys)
+        val lister = listModels
+        val result = when {
+            keys.isEmpty() -> Outcome.Err(AppError.Unauthorized("کلید API این پروفایل ثبت نشده است."))
+            lister == null -> Outcome.Err(AppError.Unknown("لیست‌کنندهٔ مدل‌ها در دسترس نیست."))
+            else -> lister(profile.baseUrl, keys, settingsRepository.relayUrlNow())
         }
         dao.updateStatus(profile.id, if (result is Outcome.Ok) STATUS_OK else STATUS_ERROR, System.currentTimeMillis())
         return result

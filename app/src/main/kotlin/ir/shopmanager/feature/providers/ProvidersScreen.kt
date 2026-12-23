@@ -97,9 +97,11 @@ private fun ProvidersContent(container: AppContainer) {
                 item {
                     RelayCard(
                         relayUrl = ui.relayUrl,
+                        relayEnabled = ui.relayEnabled,
                         draft = ui.relayDraft,
                         message = ui.relayMessage,
                         onDraftChange = vm::updateRelayDraft,
+                        onEnabledChange = vm::setRelayEnabled,
                         onSave = vm::saveRelay,
                     )
                 }

@@ -87,6 +87,24 @@ class ProviderRelayTest {
     }
 
     @Test
+    fun `a disabled relay in settings falls back to the provider host`() = runTest {
+        server.enqueue(streamDone())
+
+        // The switch is off: the stored URL survives in settings, but the effective relay is blank.
+        val storedRelay = "https://relay.example.invalid"
+        client().chat(
+            baseUrl = relayUrl() + "/v1",
+            apiKeys = listOf("sk_provider"),
+            model = "test-model",
+            messages = listOf(ChatMessage(Role.User, "سلام")),
+            tools = emptyList(),
+            relayUrl = ir.shopmanager.data.local.effectiveRelayUrl(storedRelay, enabled = false),
+        ).toList()
+
+        assertEquals("/v1/chat/completions", server.takeRequest().path)
+    }
+
+    @Test
     fun `listModels goes through the relay too`() = runTest {
         server.enqueue(MockResponse().setBody("""{"data":[{"id":"m1"}]}"""))
 

@@ -159,7 +159,9 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
             container.settingsRepository.setProvider(u.providerBaseUrl, u.providerModel)
             _ui.value = _ui.value.copy(fetchingModels = true, modelsMessage = null)
             val key = container.secretStore.get(SecretStore.PROVIDER_API_KEY).orEmpty()
-            when (val r = OpenAiCompatibleClient(container.logger).listModels(u.providerBaseUrl, key)) {
+            // The relay is global and optional: an empty effective URL keeps the provider host.
+            val relay = container.settingsRepository.relayUrlNow()
+            when (val r = OpenAiCompatibleClient(container.logger).listModels(u.providerBaseUrl, key, relayUrl = relay)) {
                 is Outcome.Ok -> _ui.value = _ui.value.copy(
                     fetchingModels = false, availableModels = r.value,
                     modelsMessage = "${r.value.size} مدل دریافت شد.",
@@ -188,7 +190,12 @@ class SettingsViewModel(private val container: AppContainer, initial: ShopSettin
                 )
                 return@launch
             }
-            val event = OpenAiCompatibleClient(container.logger).probe(u.providerBaseUrl, key, u.providerModel)
+            val event = OpenAiCompatibleClient(container.logger).probe(
+                u.providerBaseUrl,
+                key,
+                u.providerModel,
+                relayUrl = container.settingsRepository.relayUrlNow(),
+            )
             _ui.value = when (event) {
                 is ProviderEvent.AssistantDone -> _ui.value.copy(
                     providerTesting = false, providerTestOk = true, providerTestMessage = event.message.content,

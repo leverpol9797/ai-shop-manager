@@ -151,9 +151,12 @@ class OpenAiCompatibleClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    /** Single-key form, kept for existing callers; delegates to the list overload. */
-    suspend fun listModels(baseUrl: String, apiKey: String): Outcome<List<String>> =
-        listModels(baseUrl, listOf(apiKey))
+    /**
+     * Single-key form, kept for existing callers; delegates to the list overload. A non-blank
+     * [relayUrl] replaces the provider host, like the list overload.
+     */
+    suspend fun listModels(baseUrl: String, apiKey: String, relayUrl: String = ""): Outcome<List<String>> =
+        listModels(baseUrl, listOf(apiKey), relayUrl)
 
     /**
      * Fetches the model list from an OpenAI-compatible `{base}/models` endpoint.
@@ -202,9 +205,12 @@ class OpenAiCompatibleClient(
         Outcome.Err(AppError.Unknown())
     }
 
-    /** Single-key form, kept for existing callers; delegates to the list overload. */
-    suspend fun probe(baseUrl: String, apiKey: String, model: String): ProviderEvent =
-        probe(baseUrl, listOf(apiKey), model)
+    /**
+     * Single-key form, kept for existing callers; delegates to the list overload. A non-blank
+     * [relayUrl] replaces the provider host, like the list overload.
+     */
+    suspend fun probe(baseUrl: String, apiKey: String, model: String, relayUrl: String = ""): ProviderEvent =
+        probe(baseUrl, listOf(apiKey), model, relayUrl)
 
     /**
      * One tiny non-streaming request to distinguish bad key, bad URL, bad model and quota errors.
@@ -257,7 +263,10 @@ class OpenAiCompatibleClient(
         ProviderEvent.Failed("کلید API سرویس مدل نامعتبر است.")
     }
 
-    /** Single-key form, kept for existing callers; delegates to the list overload. */
+    /**
+     * Single-key form, kept for existing callers; delegates to the list overload. A non-blank
+     * [relayUrl] replaces the provider host, like the list overload.
+     */
     fun chat(
         baseUrl: String,
         apiKey: String,
@@ -265,7 +274,8 @@ class OpenAiCompatibleClient(
         messages: List<ChatMessage>,
         tools: List<ToolSpec>,
         temperature: Double = 0.3,
-    ): Flow<ProviderEvent> = chat(baseUrl, listOf(apiKey), model, messages, tools, temperature)
+        relayUrl: String = "",
+    ): Flow<ProviderEvent> = chat(baseUrl, listOf(apiKey), model, messages, tools, temperature, relayUrl)
 
     /**
      * Streams one chat completion. With several [apiKeys] a 401/403/429 response is retried

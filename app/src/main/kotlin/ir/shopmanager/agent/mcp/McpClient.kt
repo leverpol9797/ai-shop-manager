@@ -54,7 +54,7 @@ class McpClient(
     private val logger: AppLogger? = null,
     private val maxPages: Int = MAX_PAGES,
     private val maxSseLines: Int = MAX_SSE_LINES,
-) {
+) : ir.shopmanager.data.local.McpConnection {
     private val endpoint: String = normalizeBaseUrl(baseUrl)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val nextId = AtomicLong(1)
@@ -73,7 +73,7 @@ class McpClient(
     private var closed: Boolean = false
 
     /** Performs the MCP handshake: `initialize`, then the `notifications/initialized` notification. */
-    suspend fun initialize(): Outcome<McpServerInfo> {
+    override suspend fun initialize(): Outcome<ir.shopmanager.data.local.McpServerSummary> {
         val params = buildJsonObject {
             put("protocolVersion", PROTOCOL_VERSION)
             putJsonObject("capabilities") {}
@@ -102,8 +102,16 @@ class McpClient(
         )
         return when (val n = notify("notifications/initialized")) {
             is Outcome.Err -> n
-            is Outcome.Ok -> Outcome.Ok(info)
+            is Outcome.Ok -> Outcome.Ok(
+                ir.shopmanager.data.local.McpServerSummary(info.name, info.version, info.protocolVersion),
+            )
         }
+    }
+
+    /** Names of the listed tools, for the data layer's connection contract. */
+    override suspend fun toolNames(): List<String> = when (val listed = listTools()) {
+        is Outcome.Ok -> listed.value.map { it.name }
+        is Outcome.Err -> emptyList()
     }
 
     /** Lists every tool, following `nextCursor` pagination up to a bounded number of pages. */

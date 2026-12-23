@@ -39,6 +39,11 @@ data class TurnRequest(
     val tools: List<AgentTool>,
     /** Model <-> tool rounds per turn; the app passes the configured limit. */
     val maxSteps: Int = 6,
+    /**
+     * Effective relay host (blank when the relay is off). The KMP adapter takes it from its
+     * constructor; this field is for the local harness, whose client is built per turn.
+     */
+    val relayUrl: String = "",
 )
 
 /** UI-facing events of a turn. Tool events are already human readable. */
@@ -125,7 +130,7 @@ class LocalHarnessRuntime(
             }
         }
         loop.run(
-            config = AgentLoop.Config(request.baseUrl, request.apiKey, request.model),
+            config = AgentLoop.Config(request.baseUrl, request.apiKey, request.model, request.relayUrl),
             history = turnHistory,
             systemPrompt = request.systemPrompt,
             onEvent = { event ->

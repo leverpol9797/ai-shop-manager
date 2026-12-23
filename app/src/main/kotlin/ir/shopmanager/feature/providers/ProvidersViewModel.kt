@@ -8,6 +8,8 @@ import ir.shopmanager.core.common.Outcome
 import ir.shopmanager.data.local.ProviderProfileEntity
 import ir.shopmanager.data.local.ProviderProfileRepository
 import ir.shopmanager.data.local.SettingsRepository
+import ir.shopmanager.data.local.effectiveRelayUrl
+import ir.shopmanager.data.local.relaySwitchAllowed
 import ir.shopmanager.data.secure.SecretStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +42,8 @@ data class ProvidersUi(
     val message: String? = null,
     // --- relay ---
     val relayUrl: String = "",
+    /** Whether the saved relay is used; the URL is kept while this is false. */
+    val relayEnabled: Boolean = true,
     val relayDraft: String = "",
     val relayMessage: String? = null,
     // --- keys of the open dialog ---
@@ -99,6 +103,7 @@ class ProvidersViewModel(
             settings.settings.collect { s ->
                 _ui.value = _ui.value.copy(
                     relayUrl = s.relayUrl,
+                    relayEnabled = s.relayEnabled,
                     relayDraft = if (relayDirty) _ui.value.relayDraft else s.relayUrl,
                 )
             }
@@ -112,7 +117,7 @@ class ProvidersViewModel(
         _ui.value = _ui.value.copy(relayDraft = text, relayMessage = null)
     }
 
-    /** Persists the relay address; an empty field disables the relay. */
+    /** Persists the relay address; an empty field clears it and with it turns the relay off. */
     fun saveRelay() {
         val url = _ui.value.relayDraft.trim()
         viewModelScope.launch {
@@ -122,6 +127,25 @@ class ProvidersViewModel(
                 relayUrl = url,
                 relayDraft = url,
                 relayMessage = if (url.isEmpty()) "رله خاموش شد؛ درخواست‌ها مستقیم ارسال می‌شوند." else "آدرس رله ذخیره شد.",
+            )
+        }
+    }
+
+    /**
+     * Turns the relay on or off without changing its address. Switching on is refused while no
+     * address is saved (the switch is disabled in the UI too), so the flag never promises a
+     * route that does not exist.
+     */
+    fun setRelayEnabled(enabled: Boolean) {
+        if (enabled && !relaySwitchAllowed(_ui.value.relayUrl)) {
+            _ui.value = _ui.value.copy(relayMessage = "اول آدرس رله را ذخیره کن.")
+            return
+        }
+        viewModelScope.launch {
+            settings.setRelayEnabled(enabled)
+            _ui.value = _ui.value.copy(
+                relayEnabled = enabled,
+                relayMessage = if (enabled) "رله روشن شد؛ درخواست‌ها از رله عبور می‌کنند." else "رله خاموش شد؛ آدرس حفظ شد و درخواست‌ها مستقیم ارسال می‌شوند.",
             )
         }
     }
@@ -344,7 +368,11 @@ class ProvidersViewModel(
                 _ui.value = _ui.value.copy(modelsLoading = false, modelsError = "اول یک کلید API ثبت کن.")
                 return@launch
             }
-            when (val result = OpenAiCompatibleClient(container.logger).listModels(normalizeUrl(baseUrl), firstKey)) {
+            when (val result = OpenAiCompatibleClient(container.logger).listModels(
+                normalizeUrl(baseUrl),
+                listOf(firstKey),
+                relayUrl = effectiveRelayUrl(_ui.value.relayUrl, _ui.value.relayEnabled),
+            )) {
                 is Outcome.Ok -> _ui.value = _ui.value.copy(
                     modelsLoading = false,
                     models = result.value,

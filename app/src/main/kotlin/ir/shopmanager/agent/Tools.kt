@@ -331,6 +331,21 @@ class RegisteredAgentTool(
 private const val AUDIT_TOOL_LIMIT = 20
 
 /**
+ * Services the tool set is built from. The composition root implements it, so the agent layer
+ * depends on this contract instead of on the app's container.
+ */
+interface AgentToolServices {
+    /** Model list used for logging/limits; null when the app has no logger wired. */
+    val logger: AppLogger
+    val toolRegistry: ToolRegistry?
+    val inventoryLedger: InventoryLedger
+    /** Audit rows for the `audit.recent` tool. */
+    suspend fun recentAudit(limit: Int): List<AuditEntry>
+    fun wooStore(url: String): WooStore?
+    fun wooWriter(url: String): WooStoreWriter?
+}
+
+/**
  * Assembles the tool set for one agent run. Store tools need a configured store;
  * terminal/workspace tools stay off unless the user enabled them in settings.
  *
@@ -338,7 +353,7 @@ private const val AUDIT_TOOL_LIMIT = 20
  * every registered tool becomes available under its manifest id (subject to [profile]).
  */
 fun buildAgentTools(
-    container: AppContainer,
+    services: AgentToolServices,
     storeUrl: String,
     currency: String,
     terminalEnabled: Boolean = false,
@@ -348,27 +363,27 @@ fun buildAgentTools(
     skillCatalog: SkillCatalog? = null,
     memoryDir: File? = null,
     environment: AppEnvironment? = null,
-    toolRegistry: ToolRegistry? = container.toolRegistry,
+    toolRegistry: ToolRegistry? = services.toolRegistry,
     limits: ShopSettings = ShopSettings(),
 ): List<AgentTool> {
     val tools = mutableListOf<AgentTool>()
-    container.wooStore(storeUrl)?.let { store ->
+    services.wooStore(storeUrl)?.let { store ->
         tools += ShopTools(store, currency).all()
         tools += OrderTools(store, currency).all()
         tools += CustomerTools(store).all()
-        container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency, container.inventoryLedger).all() }
+        services.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency, services.inventoryLedger).all() }
     }
     // The audit trail lives in the local Room table, not in the store: read it even when no
     // store is configured, and let the tool report an empty table as such.
-    tools += GeneralTools(auditReader = { container.database.auditDao().recent(AUDIT_TOOL_LIMIT).first() }).all()
+    tools += GeneralTools(auditReader = { services.recentAudit(AUDIT_TOOL_LIMIT) }).all()
     // The inventory ledger is local Room history too, so its read-only tools never need the store.
-    tools += InventoryLedgerTools(container.inventoryLedger).all()
+    tools += InventoryLedgerTools(services.inventoryLedger).all()
     tools += JsonTool()
-    tools += HttpFetchTool(logger = container.logger, maxBytes = limits.httpFetchMaxBytes)
+    tools += HttpFetchTool(logger = services.logger, maxBytes = limits.httpFetchMaxBytes)
     if (profile == AgentProfile.Developer) {
         val workspace = DeveloperWorkspace(
             workspaceDir,
-            container.logger,
+            services.logger,
             maxSearchFiles = limits.devSearchMaxFiles,
             maxSearchBytes = limits.devSearchMaxBytes,
             maxPatchBytes = limits.devPatchMaxBytes,
@@ -381,11 +396,11 @@ fun buildAgentTools(
                     timeoutMs = limits.shellTimeoutMs,
                     maxOutputBytes = limits.shellMaxOutputBytes,
                 ),
-                logger = container.logger,
+                logger = services.logger,
             )
             tools += WorkspaceTools(
                 workspaceDir,
-                logger = container.logger,
+                logger = services.logger,
                 maxReadBytes = limits.workspaceMaxReadBytes,
                 maxWriteBytes = limits.workspaceMaxWriteBytes,
                 maxOverwriteBytes = limits.workspaceMaxOverwriteBytes,
