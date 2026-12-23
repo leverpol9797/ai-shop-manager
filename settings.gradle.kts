@@ -20,3 +20,4 @@ includeBuild("third_party/kmp-agent-runtime")
 
 rootProject.name = "ai-shop-manager"
 include(":app")
+include(":core")
