@@ -50,6 +50,16 @@ app/src/main/kotlin/ir/shopmanager/
 - تأیید ابزار به هش آرگومان‌های همان فراخوانی گره خورده است (ضد تغییر بین تأیید و اجرا).
 - خروجی ابزارها داده نامعتبر تلقی می‌شود، نه دستور؛ مدل مرجع مجوز نیست.
 
+## مستندات معماری
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — ساختار لایه‌ها و جهت وابستگی‌ها
+- [ARCHITECTURE_AUDIT.md](ARCHITECTURE_AUDIT.md) — اندازه‌گیری‌های واقعی کد و وابستگی بسته‌ها
+- [MODULE_SDK.md](MODULE_SDK.md) / [PLUGIN_SDK.md](PLUGIN_SDK.md) — چرخهٔ عمر ماژول و افزونه
+- [PROVIDER_SDK.md](PROVIDER_SDK.md) / [GATEWAY_ADAPTER_SDK.md](GATEWAY_ADAPTER_SDK.md) — ارائه‌دهندهٔ مدل و درگاه پیام‌رسان
+- [AGENT_DEVELOPMENT_WORKFLOW.md](AGENT_DEVELOPMENT_WORKFLOW.md) — ابزارهای عامل و چرخهٔ توسعه
+- [SECURITY.md](SECURITY.md) — مدل امنیتی و محدودیت‌ها
+- [IMPLEMENTATION_REPORT.md](IMPLEMENTATION_REPORT.md) — چه چیزی ساخته و چه چیزی تأیید شد
+
 ## مجوز
 
 کد اپ: مالکیت خصوصی (فعلاً). فونت وزیرمتن: SIL OFL 1.1 (`app/src/main/assets/licenses/`).
