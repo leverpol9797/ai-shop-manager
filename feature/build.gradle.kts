@@ -25,6 +25,7 @@ android {
 }
 
 dependencies {
+    api(project(":composition"))
     api(project(":core"))
     api(project(":data"))
     api(project(":agent"))
