@@ -8,6 +8,7 @@ import ir.shopmanager.agent.shell.ShellPolicy
 import ir.shopmanager.agent.shell.ShellTool
 import ir.shopmanager.agent.shell.WorkspaceTools
 import ir.shopmanager.agent.dev.DevTools
+import ir.shopmanager.agent.diagnostics.SystemTools
 import ir.shopmanager.agent.dev.DeveloperWorkspace
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.registry.RegisteredTool
@@ -350,6 +351,8 @@ interface AgentToolServices {
     fun logReader(): ir.shopmanager.agent.diagnostics.AppLogReader?
     /** Device resource snapshot for `system.resource_usage`; null keeps the tool off. */
     fun usageProvider(): (() -> ir.shopmanager.agent.self.ResourceUsage)?
+    /** Plugin runtime state for `system.modules`; null keeps the plugin list empty. */
+    fun pluginRegistry(): ir.shopmanager.agent.plugin.PluginRegistry?
 }
 
 /**
@@ -423,6 +426,13 @@ fun buildAgentTools(
     environment?.let { env ->
         tools += SelfTools { env }.all()
     }
+    // Introspection of the live app: registry/plugin counts and the same environment snapshot.
+    // Every source is optional, so the tools report what is really wired instead of guessing.
+    tools += SystemTools(
+        tools = { toolRegistry?.list().orEmpty() },
+        plugins = { services.pluginRegistry()?.installed().orEmpty() },
+        environment = { environment },
+    ).all()
     // Memory and storage figures the app can read without root; the Android snapshot is
     // supplied by the composition root so this package stays platform-free.
     services.usageProvider()?.let { usage -> tools += ResourceUsageTools(usage).all() }

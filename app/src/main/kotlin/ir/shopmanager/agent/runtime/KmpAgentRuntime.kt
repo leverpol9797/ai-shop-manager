@@ -587,6 +587,12 @@ class KmpAgentRuntime(
         // Tool call ids already reported as messages; the runtime should complete each item once,
         // but persisting a call twice would duplicate it in the stored history.
         val reportedCalls = mutableSetOf<String>()
+        // Tool call ids a card was shown for, started or finished: the settled item list of
+        // TurnCompleted is checked against this to recover a call the live stream dropped.
+        val cardedCalls = mutableSetOf<String>()
+        // Tool call ids whose card was opened by ToolStarted but never closed by
+        // ToolFinished; a dropped completion would leave the card spinning forever.
+        val openCards = mutableSetOf<String>()
         handle.events.collect { event ->
             when (event) {
                 is TurnEvent.ItemDelta -> {
@@ -595,12 +601,14 @@ class KmpAgentRuntime(
                         sink.emit(TurnUpdate.TextDelta(event.text))
                     }
                 }
-                is TurnEvent.ItemStarted -> handleItem(event.item, tools, handledApprovals, handle, sink, scope)
-                is TurnEvent.ItemUpdated -> handleItem(event.item, tools, handledApprovals, handle, sink, scope)
+                is TurnEvent.ItemStarted -> handleItem(event.item, tools, handledApprovals, handle, sink, scope, cardedCalls, openCards)
+                is TurnEvent.ItemUpdated -> handleItem(event.item, tools, handledApprovals, handle, sink, scope, cardedCalls, openCards)
                 is TurnEvent.ItemCompleted -> when (val item = event.item) {
                     is SessionItem.ToolCall -> {
                         val output = item.output.orEmpty()
                         val callId = item.id.value
+                        cardedCalls += callId
+                        openCards -= callId
                         if (reportedCalls.add(callId)) {
                             // The runtime streams the call and its result as separate items; the
                             // assistant call is persisted right before the tool result it answers.
@@ -645,6 +653,11 @@ class KmpAgentRuntime(
                         sink.emit(TurnUpdate.Failed("اجرای نوبت متوقف شد."))
                     } else {
                         finalText = event.result.finalResponse
+                        // A tool call can be missing from the live stream (a dropped
+                        // ItemStarted/ItemCompleted) while the settled turn still holds it. The
+                        // runtime's result is the authoritative item list, so a call no card
+                        // was shown for is reported now instead of vanishing.
+                        producedMessages += recoverUncardedToolCalls(event.result.items, cardedCalls, openCards, reportedCalls, sink, scope)
                     }
                 }
                 is TurnEvent.TurnStarted, is TurnEvent.OutputInvalidated, is TurnEvent.UsageUpdated -> Unit
@@ -665,6 +678,57 @@ class KmpAgentRuntime(
         )
     }
 
+    /**
+     * Reports the tool calls of the settled turn that never produced a live card, so a dropped
+     * `ItemStarted`/`ItemCompleted` cannot hide a tool the model actually ran. Each recovered
+     * call becomes the same card and history pair the live path emits, plus a Persian notice
+     * saying the card came from the turn history.
+     *
+     * @return how many [TurnUpdate.MessageProduced] events were emitted (the two per call).
+     */
+    private suspend fun recoverUncardedToolCalls(
+        settledItems: List<SessionItem>,
+        cardedCalls: Set<String>,
+        openCards: MutableSet<String>,
+        reportedCalls: MutableSet<String>,
+        sink: TurnSink,
+        scope: TurnScope,
+    ): Int {
+        var produced = 0
+        for (item in settledItems) {
+            if (item !is SessionItem.ToolCall) continue
+            val callId = item.id.value
+            val cardWasOpen = openCards.remove(callId)
+            if (callId in cardedCalls && !cardWasOpen) continue
+            val output = item.output.orEmpty()
+            val finished = item.status == ItemStatus.COMPLETED || item.status == ItemStatus.FAILED || item.status == ItemStatus.DECLINED
+            logger?.w("KmpRuntime", "${scope.tagPrefix()}tool call missing from the live stream call=$callId tool=${item.tool} finished=$finished openCard=$cardWasOpen")
+            if (!cardWasOpen) sink.emit(TurnUpdate.ToolStarted(item.tool, summarizeArguments(item.arguments)))
+            if (reportedCalls.add(callId)) {
+                sink.emit(
+                    TurnUpdate.MessageProduced(
+                        ChatMessage(
+                            Role.Assistant,
+                            toolCalls = listOf(ir.shopmanager.agent.ToolCall(callId, item.tool, item.arguments)),
+                        ),
+                    ),
+                )
+                sink.emit(TurnUpdate.MessageProduced(ChatMessage(Role.Tool, output, toolCallId = callId)))
+                produced += 2
+            }
+            sink.emit(
+                TurnUpdate.ToolFinished(
+                    name = item.tool,
+                    summary = output.take(SUMMARY_CHARS),
+                    ok = toolResultSucceeded(success = null, status = item.status, output = output),
+                    result = output,
+                ),
+            )
+            sink.emit(TurnUpdate.Info(TurnCompletionRules.lostToolCallNotice(item.tool, finished)))
+        }
+        return produced
+    }
+
     private suspend fun handleItem(
         item: SessionItem,
         tools: List<AgentTool>,
@@ -672,10 +736,14 @@ class KmpAgentRuntime(
         handle: TurnHandle,
         sink: TurnSink,
         scope: TurnScope,
+        cardedCalls: MutableSet<String>,
+        openCards: MutableSet<String>,
     ) {
         when (item) {
             is SessionItem.ToolCall -> {
                 if (item.status == ItemStatus.IN_PROGRESS) {
+                    cardedCalls += item.id.value
+                    openCards += item.id.value
                     sink.emit(TurnUpdate.ToolStarted(item.tool, summarizeArguments(item.arguments)))
                 }
             }

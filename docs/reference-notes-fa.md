@@ -52,6 +52,19 @@
 - الگوهای خوب: Container به‌عنوان Composition Root؛ Gatewayهای باریک برای UI (`ChatRepository`، `RuntimeExecutionGateway`)؛ Registry با Owner-scoped replace/remove؛ Mutex به‌ازای Session + Semaphore سراسری؛ Workspace به‌ازای Session؛ خطاهای ساختاریافتهٔ ابزار با Hint؛ Foreground Service به‌عنوان پوسته با Runtime ref-counted.
 - ضدالگوها: `ChatViewModel` ۲٬۶۴۹ خطی؛ Runtime یکپارچهٔ ۱٬۴۴۴ خطی؛ Singleton سراسری `AndroidUserActionBridge`؛ `ThreadLocal` برای Session؛ Tool Context قابل تغییر.
 
+## ابزارهای عیب‌یابی عامل (logs و system)
+
+ابزارهای خواندن لاگ و بررسی وضعیت سیستم که عامل در پروفایل مصرف‌کننده هم دارد:
+
+- `logs.search` (کم‌خطر): جستجوی متن در جدول `app_log` با فیلتر اختیاری سطح (D/I/W/E)، تگ و تعداد (پیش‌فرض ۲۰، حداکثر ۱۰۰).
+- `logs.recent` (کم‌خطر): آخرین سطرهای لاگ با فیلتر حداقل سطح.
+- `logs.errors` (کم‌خطر): فقط سطرهای هشدار و خطا (W/E) برای عیب‌یابی سریع.
+- `logs.clear` (متوسط‌خطر): پاک‌کردن همهٔ لاگ‌ها؛ چون تغییر می‌دهد، نیاز به تأیید کاربر دارد.
+- `system.status` و `system.capabilities` و `system.modules` و `system.version` (کم‌خطر): وضعیت ابزارها و افزونه‌ها، قابلیت‌های فعال، مصرف حافظهٔ JVM و نسخهٔ اپ/دستگاه/موتور اجرا.
+- `system.resource_usage` (کم‌خطر): حافظه و فضای ذخیره‌سازی دستگاه؛ بدون روت، CPU و رم هر فرآیند در اندروید خوانده نمی‌شود.
+
+خروجی همه کوتاه است (تاریخ شمسی، سطح، تگ، پیام بریده‌شده) و لاگر پیش از ذخیره، کلیدها و توکن‌ها را حذف می‌کند.
+
 ## جمع‌بندی برای محصول ما
 
 1. قراردادهای خودمان (`AgentRuntimePort`، `ToolManifest`، `ApprovalGate`) مستقل از کتابخانه‌ها.

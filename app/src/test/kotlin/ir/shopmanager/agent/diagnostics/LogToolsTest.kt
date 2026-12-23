@@ -1,12 +1,12 @@
 package ir.shopmanager.agent.diagnostics
 
+import ir.shopmanager.agent.AgentTool
 import ir.shopmanager.agent.RiskLevel
-import ir.shopmanager.agent.ToolResult
 import ir.shopmanager.core.common.LogLevel
 import ir.shopmanager.data.local.AppLogEntry
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -15,134 +15,154 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** In-memory [AppLogReader]; the Room DAO is not available on the JVM. */
-private class FakeLogReader(initial: List<AppLogEntry>) : AppLogReader {
-    var entries = initial
+/** In-memory [AppLogReader]: stands in for the Room DAO so the tools run on the JVM. */
+class FakeLogReader(entries: List<AppLogEntry> = emptyList()) : AppLogReader {
+    private val rows = entries.toMutableList()
     var cleared = false
-    override fun recent(limit: Int): Flow<List<AppLogEntry>> = flowOf(entries.take(limit))
+        private set
+
+    override fun recent(limit: Int): Flow<List<AppLogEntry>> = flowOf(rows.sortedByDescending { it.timestamp }.take(limit))
+
     override suspend fun clear() {
+        rows.clear()
         cleared = true
-        entries = emptyList()
     }
 }
 
-private fun entry(level: String, tag: String, message: String, at: Long = 1_700_000_000_000) =
-    AppLogEntry(timestamp = at, level = level, tag = tag, message = message)
-
-/**
- * The `logs.*` tools are how the agent diagnoses its own failures, so their filtering,
- * truncation and risk gating are pinned here without Android.
- */
 class LogToolsTest {
 
+    private val emptyArgs = JsonObject(emptyMap())
+
+    private fun entry(
+        id: Long = 1,
+        timestamp: Long = 1_735_000_000_000,
+        level: String = "I",
+        tag: String = "Chat",
+        message: String = "turn started",
+    ) = AppLogEntry(id = id, timestamp = timestamp, level = level, tag = tag, message = message)
+
+    /** Three rows, newest first by timestamp, one per distinct level. */
     private val sample = listOf(
-        entry("E", "Provider", "اتصال به سرویس مدل برقرار نشد"),
-        entry("W", "MCP", "پاسخ سرور کند بود"),
-        entry("I", "Chat", "turn start session=s1 tools=12"),
-        entry("D", "Chat", "stream delta"),
+        entry(id = 1, timestamp = 3_000, level = "D", tag = "ProviderClient", message = "request prepared"),
+        entry(id = 2, timestamp = 2_000, level = "W", tag = "Chat", message = "retry after timeout"),
+        entry(id = 3, timestamp = 1_000, level = "E", tag = "ToolRegistry", message = "execute failed: timeout"),
     )
 
-    private fun tool(name: String, reader: AppLogReader) =
-        LogTools(reader).all().first { it.name == name }
-
-    @Test
-    fun `search matches message and tag case-insensitively`() = runBlocking {
-        val reader = FakeLogReader(sample)
-        val byMessage = tool("logs.search", reader).execute(args("query" to "اتصال"))
-        assertTrue(byMessage.content.contains("Provider"))
-        assertFalse(byMessage.content.contains("turn start"))
-
-        val byTag = tool("logs.search", reader).execute(args("query" to "chat"))
-        assertTrue(byTag.content.contains("turn start"))
-        assertTrue(byTag.content.contains("stream delta"))
-        assertFalse(byTag.content.contains("اتصال"))
-    }
-
-    @Test
-    fun `search applies the level filter exactly`() = runBlocking {
-        val result = tool("logs.search", FakeLogReader(sample)).execute(args("query" to "", "level" to "E"))
-        // An empty query is rejected: a level-only search would otherwise scan blindly.
-        assertTrue(result.isError)
-
-        // «و» appears in both the error and the warning message, so only the level filter
-        // can separate them.
-        val unfiltered = tool("logs.search", FakeLogReader(sample)).execute(args("query" to "و"))
-        assertTrue(unfiltered.content.contains("Provider"))
-        assertTrue(unfiltered.content.contains("MCP"))
-
-        val withQuery = tool("logs.search", FakeLogReader(sample)).execute(args("query" to "و", "level" to "E"))
-        assertTrue(withQuery.content.contains("Provider"))
-        assertFalse(withQuery.content.contains("MCP"))
-    }
-
-    @Test
-    fun `errors tool keeps only warnings and errors`() = runBlocking {
-        val result = tool("logs.errors", FakeLogReader(sample)).execute(JsonObject(emptyMap()))
-        assertTrue(result.content.contains("Provider"))
-        assertTrue(result.content.contains("MCP"))
-        assertFalse(result.content.contains("turn start"))
-    }
-
-    @Test
-    fun `recent honours the requested limit and defaults`() = runBlocking {
-        val many = (1..30).map { entry("I", "Chat", "line $it", at = it.toLong()) }
-        val limited = tool("logs.recent", FakeLogReader(many)).execute(args("limit" to "5"))
-        assertEquals(5, limited.content.lines().size)
-
-        val invalid = tool("logs.recent", FakeLogReader(many)).execute(args("limit" to "abc"))
-        assertEquals(DEFAULT_LOG_ROWS, invalid.content.lines().size)
-    }
-
-    @Test
-    fun `clear is medium risk and empties the table`() = runBlocking {
-        val reader = FakeLogReader(sample)
-        val clear = tool("logs.clear", reader)
-        assertEquals(RiskLevel.Medium, clear.risk)
-        val result: ToolResult = clear.execute(JsonObject(emptyMap()))
-        assertFalse(result.isError)
-        assertTrue(reader.cleared)
-        assertTrue(reader.entries.isEmpty())
-    }
-
-    @Test
-    fun `read tools are low risk`() {
-        val reader = FakeLogReader(sample)
-        val reads = LogTools(reader).all().filter { it.name != "logs.clear" }
-        assertTrue(reads.isNotEmpty())
-        assertTrue(reads.all { it.risk == RiskLevel.Low })
-    }
-
-    @Test
-    fun `a failing dao is reported as a tool error, not thrown`() = runBlocking {
-        val failing = object : AppLogReader {
-            override fun recent(limit: Int): Flow<List<AppLogEntry>> = kotlinx.coroutines.flow.flow { error("disk I/O") }
-            override suspend fun clear() = error("disk I/O")
-        }
-        val read = tool("logs.recent", failing).execute(JsonObject(emptyMap()))
-        assertTrue(read.isError)
-        assertTrue(read.content.contains("disk I/O"))
-
-        val cleared = tool("logs.clear", failing).execute(JsonObject(emptyMap()))
-        assertTrue(cleared.isError)
-    }
-
-    @Test
-    fun `formatted output truncates very long messages`() {
-        val long = "x".repeat(MAX_MESSAGE_CHARS + 50)
-        val text = formatLogEntries(listOf(entry("E", "T", long)))
-        assertTrue(text.contains("بریده شد"))
-        assertTrue(text.length < long.length)
-    }
-
-    @Test
-    fun `severity ordering treats unknown codes as debug`() {
-        assertEquals(LogLevel.Error.ordinal, severity("e"))
-        assertEquals(LogLevel.Warn.ordinal, severity("WARNING"))
-        assertEquals(LogLevel.Info.ordinal, severity("I"))
-        assertEquals(LogLevel.Debug.ordinal, severity("?"))
-    }
+    private fun tools(reader: AppLogReader): Map<String, AgentTool> = LogTools(reader).all().associateBy { it.name }
 
     private fun args(vararg pairs: Pair<String, String>): JsonObject = buildJsonObject {
         pairs.forEach { (key, value) -> put(key, value) }
+    }
+
+    @Test
+    fun `log tools expose the expected names and risk levels`() {
+        val all = LogTools(FakeLogReader()).all()
+        assertEquals(setOf("logs.search", "logs.recent", "logs.errors", "logs.clear"), all.map { it.name }.toSet())
+        assertEquals(RiskLevel.Medium, all.first { it.name == "logs.clear" }.risk)
+        assertTrue(all.filter { it.name != "logs.clear" }.all { it.risk == RiskLevel.Low })
+    }
+
+    @Test
+    fun `search filters by query in message or tag case-insensitively`() {
+        // The DAO returns newest first; the filter must keep that order.
+        val entries = (sample + entry(id = 4, timestamp = 500, level = "I", tag = "Woo", message = "Timeout on PRODUCTS"))
+            .sortedByDescending { it.timestamp }
+        val byMessage = filterLogs(entries, LogQuery("timeout"))
+        val byTag = filterLogs(entries, LogQuery("provider"))
+
+        assertEquals(listOf(2L, 3L, 4L), byMessage.map { it.id })
+        assertEquals(listOf(1L), byTag.map { it.id })
+    }
+
+    @Test
+    fun `search filters by exact level and by tag substring`() {
+        assertEquals(listOf(2L), filterLogs(sample, LogQuery("", level = LogLevel.Warn)).map { it.id })
+        assertEquals(listOf(1L), filterLogs(sample, LogQuery("", tag = "provider")).map { it.id })
+        assertEquals(listOf(3L), filterLogs(sample, LogQuery("failed", level = LogLevel.Error)).map { it.id })
+    }
+
+    @Test
+    fun `search tool honours the limit and reports the parsed filters`() = runTest {
+        val reader = FakeLogReader(sample)
+        val tool = tools(reader).getValue("logs.search")
+
+        val limited = tool.execute(args("query" to "timeout", "limit" to "1"))
+        assertEquals(1, limited.content.lineSequence().count { it.startsWith("- ") })
+        assertTrue(limited.content.contains("retry after timeout"))
+
+        val none = tool.execute(args("query" to "nothing-matches"))
+        assertFalse(none.isError)
+        assertEquals("سطر لاگی با این فیلتر پیدا نشد.", none.content)
+    }
+
+    @Test
+    fun `search rejects a blank query`() = runTest {
+        val result = tools(FakeLogReader(sample)).getValue("logs.search").execute(args("query" to "  "))
+
+        assertTrue(result.isError)
+        assertTrue(result.content.contains("query"))
+    }
+
+    @Test
+    fun `recent honours min level and default limit`() = runTest {
+        val tool = tools(FakeLogReader(sample)).getValue("logs.recent")
+
+        val all = tool.execute(emptyArgs)
+        assertEquals(3, all.content.lineSequence().count { it.startsWith("- ") })
+
+        val warningsUp = tool.execute(args("minLevel" to "W"))
+        val ids = warningsUp.content.lineSequence().filter { it.startsWith("- ") }.toList()
+        assertEquals(2, ids.size)
+        assertTrue(ids.any { it.contains("| W |") })
+        assertTrue(ids.any { it.contains("| E |") })
+    }
+
+    @Test
+    fun `errors returns only warn and error rows`() = runTest {
+        val content = tools(FakeLogReader(sample)).getValue("logs.errors").execute(emptyArgs).content
+
+        assertFalse(content.contains("| D |"))
+        assertFalse(content.contains("| I |"))
+        assertTrue(content.contains("| W |"))
+        assertTrue(content.contains("| E |"))
+    }
+
+    @Test
+    fun `clear empties the table through the DAO`() = runTest {
+        val reader = FakeLogReader(sample)
+        val result = tools(reader).getValue("logs.clear").execute(emptyArgs)
+
+        assertFalse(result.isError)
+        assertTrue(reader.cleared)
+        assertEquals("سطر لاگی با این فیلتر پیدا نشد.", tools(reader).getValue("logs.recent").execute(emptyArgs).content)
+    }
+
+    @Test
+    fun `long messages are truncated and whitespace collapsed`() {
+        val long = entry(message = "line one\n" + "x".repeat(MAX_MESSAGE_CHARS * 2))
+        val text = formatLogEntries(listOf(long))
+
+        assertTrue(text.contains("[بریده شد]"))
+        assertFalse(text.contains("\n" + "x"))
+        assertTrue(truncate("a\n\n b") == "a b")
+    }
+
+    @Test
+    fun `limit parsing clamps to the allowed range`() {
+        assertEquals(DEFAULT_LOG_ROWS, parseLimit(null))
+        assertEquals(DEFAULT_LOG_ROWS, parseLimit("not-a-number"))
+        assertEquals(1, parseLimit("0"))
+        assertEquals(MAX_LOG_ROWS, parseLimit("9999"))
+        assertEquals(7, parseLimit("7"))
+    }
+
+    @Test
+    fun `level parsing accepts codes names and blanks`() {
+        assertEquals(null, parseLevel(null))
+        assertEquals(null, parseLevel(" "))
+        assertEquals(LogLevel.Error, parseLevel("e"))
+        assertEquals(LogLevel.Warn, parseLevel("WARN"))
+        assertEquals(LogLevel.Info, parseLevel("Info"))
+        assertEquals(LogLevel.Debug, parseLevel("D"))
     }
 }

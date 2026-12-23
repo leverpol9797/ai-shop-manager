@@ -28,9 +28,15 @@ enum class AgentProfile(val id: String, val labelFa: String) {
          * Tool families the consumer profile may use: the shop itself, harmless helpers and its
          * own memory. `memory.save` stays Medium risk, so the approval gate still applies to a
          * write while `memory.read` (Low) is allowed outright.
+         *
+         * `logs` and `system` are here so the assistant can diagnose itself: the reads are Low
+         * risk, and `logs.clear` stays Medium risk so the approval gate still applies to it.
          */
         val consumerFamilies =
-            setOf("products", "orders", "customers", "inventory", "audit", "general", "json", "self", "skill", "memory")
+            setOf(
+                "products", "orders", "customers", "inventory", "audit", "general", "json",
+                "self", "skill", "memory", "logs", "system",
+            )
 
         fun fromId(id: String?): AgentProfile = entries.firstOrNull { it.id == id } ?: Consumer
     }

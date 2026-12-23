@@ -64,4 +64,17 @@ object TurnCompletionRules {
         else -> EMPTY_TURN_NOTICE
     }
 
+    /**
+     * Persian notice for a tool call that the live event stream never reported as a card but
+     * the settled turn history still contains (the adapter reports it from there).
+     *
+     * @param toolName the tool the model called.
+     * @param finished whether the call has a settled result; an unfinished call gets other text.
+     */
+    fun lostToolCallNotice(toolName: String, finished: Boolean): String =
+        if (finished) {
+            "کارت ابزار «$toolName» از جریان زنده نیامد و از تاریخچهٔ نوبت بازیابی شد."
+        } else {
+            "ابزار «$toolName» پیش از پایان نوبت تمام نشد؛ نتیجه‌ای برای آن ثبت نشده است."
+        }
 }

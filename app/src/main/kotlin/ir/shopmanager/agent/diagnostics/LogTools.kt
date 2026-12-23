@@ -172,9 +172,6 @@ const val MAX_LOG_ROWS = 100
 /** Longest message kept per line; the rest is cut with a marker so one huge row cannot flood the model. */
 const val MAX_MESSAGE_CHARS = 400
 
-/** Longest log message shown by a tool; the rest is cut so a stack trace cannot flood the output. */
-const val MAX_MESSAGE_CHARS = 500
-
 /**
  * Applies a [LogQuery] to [entries], keeping their order (newest first as the DAO returned them).
  *

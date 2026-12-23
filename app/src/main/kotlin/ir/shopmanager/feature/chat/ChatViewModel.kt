@@ -66,7 +66,10 @@ const val MAX_PENDING_ATTACHMENTS = 3
 private const val STORED_ROLE_USER = "user"
 
 /** Names of the self-inspection tools added on top of the base tool set. */
-private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities", "self.tools", "system.resource_usage")
+private val SELF_TOOL_NAMES = listOf(
+    "self.environment", "self.capabilities", "self.tools", "system.resource_usage",
+    "system.status", "system.capabilities", "system.modules", "system.version",
+)
 
 /** Construction inputs of the cached KMP runtime; a change of any of them needs a new one. */
 private data class RuntimeKey(
@@ -808,6 +811,10 @@ class ChatViewModel(
                         turn.history.add(update.message)
                         turn.producedMessages++
                     }
+                    is TurnUpdate.Info -> {
+                        // A neutral line, not an error: the turn itself did not fail.
+                        appendTurnItem(turn, ChatItem.Info(update.messageFa))
+                    }
                     is TurnUpdate.Completed -> {
                         // The adapter streams text only for item ids it recognises; if the
                         // runtime changed them, the buffer is blank and the final text would
@@ -1047,6 +1054,7 @@ class ChatViewModel(
                     override fun recent(limit: Int) = container.database.logDao().recent(limit)
                     override suspend fun clear() = container.database.logDao().clear()
                 }
+            override fun pluginRegistry() = container.pluginRegistry
             // Without root Android exposes memory through ActivityManager and storage
             // through StatFs; CPU and per-process RAM are not readable, so none is invented.
             override fun usageProvider(): () -> ir.shopmanager.agent.self.ResourceUsage = {

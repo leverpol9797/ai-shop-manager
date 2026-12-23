@@ -65,6 +65,12 @@ sealed interface TurnUpdate {
     data class Failed(val messageFa: String) : TurnUpdate
 
     /**
+     * A neutral line for the transcript (not an error): for example that a tool card came from
+     * the settled turn history because the live event stream never reported it.
+     */
+    data class Info(val messageFa: String) : TurnUpdate
+
+    /**
      * The turn finished; [finalText] is the authoritative final assistant reply.
      *
      * It matters because [TextDelta] streaming is best effort: the KMP adapter only keeps deltas

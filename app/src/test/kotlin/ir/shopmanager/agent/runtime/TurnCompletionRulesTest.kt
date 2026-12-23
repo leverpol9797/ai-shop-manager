@@ -1,7 +1,9 @@
 package ir.shopmanager.agent.runtime
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Pure-JVM tests for [TurnCompletionRules]: no Android, no Compose, no runtime. */
@@ -60,5 +62,14 @@ class TurnCompletionRulesTest {
         assertNull(TurnCompletionRules.emptyTurnNotice(hasVisibleText = false, hasToolCard = false, hasError = true))
     }
 
-
+    @Test
+    fun `a recovered tool call is announced differently from an unfinished one`() {
+        val recovered = TurnCompletionRules.lostToolCallNotice("webfetch", finished = true)
+        val unfinished = TurnCompletionRules.lostToolCallNotice("webfetch", finished = false)
+        // Both name the tool, but only the recovered one says the card came from the history.
+        assertTrue(recovered.contains("webfetch"))
+        assertTrue(unfinished.contains("webfetch"))
+        assertTrue(recovered.contains("بازیابی"))
+        assertFalse(unfinished.contains("بازیابی"))
+    }
 }
