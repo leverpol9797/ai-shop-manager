@@ -173,7 +173,7 @@ class McpClient(
     }
 
     /** Marks the client closed and cancels in-flight calls. Safe to call more than once. */
-    fun close() {
+    override fun close() {
         closed = true
         val calls = activeCalls.toList()
         activeCalls.clear()
