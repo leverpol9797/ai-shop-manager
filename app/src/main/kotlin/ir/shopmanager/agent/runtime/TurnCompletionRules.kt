@@ -64,27 +64,4 @@ object TurnCompletionRules {
         else -> EMPTY_TURN_NOTICE
     }
 
-    /**
-     * Persian notice for a tool call that the live event stream never reported but the settled
-     * turn history still contains (the adapter recovers its card from there).
-     *
-     * @param toolName the tool the model called.
-     * @param finished whether the call has a result; an unfinished call gets a different text.
-     */
-    fun lostToolCallNotice(toolName: String, finished: Boolean): String =
-        if (finished) {
-            "فراخوانی ابزار «$toolName» در جریان زندهٔ نوبت دیده نشد؛ کارت آن از تاریخچهٔ نوبت بازیابی شد."
-        } else {
-            "ابزار «$toolName» پیش از پایان نوبت تمام نشد؛ نتیجه‌ای برای آن ثبت نشده است."
-        }
-
-    /**
-     * Ids of the settled turn's tool calls that were never reported live, in their original
-     * order and without duplicates.
-     *
-     * @param reportedIds call ids already emitted as a tool card.
-     * @param settledIds call ids of the turn's final item list.
-     */
-    fun unreportedToolCallIds(reportedIds: Set<String>, settledIds: List<String>): List<String> =
-        settledIds.filterNot(reportedIds::contains).distinct()
 }

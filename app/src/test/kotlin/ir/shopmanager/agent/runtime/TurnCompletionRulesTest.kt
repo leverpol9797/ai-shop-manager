@@ -60,28 +60,5 @@ class TurnCompletionRulesTest {
         assertNull(TurnCompletionRules.emptyTurnNotice(hasVisibleText = false, hasToolCard = false, hasError = true))
     }
 
-    @Test
-    fun `unreported tool calls are listed once, in order`() {
-        assertEquals(
-            listOf("b", "c"),
-            TurnCompletionRules.unreportedToolCallIds(reportedIds = setOf("a"), settledIds = listOf("a", "b", "c", "b")),
-        )
-    }
 
-    @Test
-    fun `a fully reported turn has nothing to recover`() {
-        assertEquals(
-            emptyList<String>(),
-            TurnCompletionRules.unreportedToolCallIds(reportedIds = setOf("a", "b"), settledIds = listOf("a", "b")),
-        )
-    }
-
-    @Test
-    fun `lost tool notices differ for a finished and an unfinished call`() {
-        val finished = TurnCompletionRules.lostToolCallNotice("shop.orders", finished = true)
-        val unfinished = TurnCompletionRules.lostToolCallNotice("shop.orders", finished = false)
-        assertEquals(true, finished.contains("shop.orders"))
-        assertEquals(true, unfinished.contains("shop.orders"))
-        assertEquals(false, finished == unfinished)
-    }
 }
