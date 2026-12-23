@@ -242,12 +242,12 @@ data class InventoryLedgerEntry(
 
 /** Ledger access. [insert] returns the new row id or -1 when the idempotency key already exists. */
 @Dao
-interface InventoryLedgerDao {
+interface InventoryLedgerDao : InventoryLedgerStore {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(entry: InventoryLedgerEntry): Long
 
     @Query("SELECT * FROM inventory_ledger ORDER BY createdAt DESC, id DESC LIMIT :limit")
-    fun recent(limit: Int = 100): Flow<List<InventoryLedgerEntry>>
+    override fun recent(limit: Int): Flow<List<InventoryLedgerEntry>>
 
     @Query("SELECT * FROM inventory_ledger WHERE sku = :sku ORDER BY createdAt DESC, id DESC")
     suspend fun bySku(sku: String): List<InventoryLedgerEntry>
