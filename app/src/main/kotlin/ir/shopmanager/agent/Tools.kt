@@ -17,6 +17,7 @@ import ir.shopmanager.agent.shop.OrderTools
 import ir.shopmanager.agent.self.AppEnvironment
 import ir.shopmanager.agent.self.MemoryStore
 import ir.shopmanager.agent.self.MemoryTools
+import ir.shopmanager.agent.self.ResourceUsageTools
 import ir.shopmanager.agent.self.SelfTools
 import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.skill.SkillTools
@@ -347,6 +348,8 @@ interface AgentToolServices {
     fun wooWriter(url: String): WooStoreWriter?
     /** In-app log table, for the `logs.*` diagnostic tools; null keeps those tools off. */
     fun logReader(): ir.shopmanager.agent.diagnostics.AppLogReader?
+    /** Device resource snapshot for `system.resource_usage`; null keeps the tool off. */
+    fun usageProvider(): (() -> ir.shopmanager.agent.self.ResourceUsage)?
 }
 
 /**
@@ -420,6 +423,9 @@ fun buildAgentTools(
     environment?.let { env ->
         tools += SelfTools { env }.all()
     }
+    // Memory and storage figures the app can read without root; the Android snapshot is
+    // supplied by the composition root so this package stays platform-free.
+    services.usageProvider()?.let { usage -> tools += ResourceUsageTools(usage).all() }
     memoryDir?.let { dir -> tools += MemoryTools(MemoryStore(dir, maxBytes = limits.memoryMaxBytes)).all() }
     // Plugin tools live in the central registry (registered by enabled extensions); expose them
     // to the agent through the same path as caller-supplied tools.

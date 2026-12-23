@@ -66,7 +66,7 @@ const val MAX_PENDING_ATTACHMENTS = 3
 private const val STORED_ROLE_USER = "user"
 
 /** Names of the self-inspection tools added on top of the base tool set. */
-private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities", "self.tools")
+private val SELF_TOOL_NAMES = listOf("self.environment", "self.capabilities", "self.tools", "system.resource_usage")
 
 /** Construction inputs of the cached KMP runtime; a change of any of them needs a new one. */
 private data class RuntimeKey(
@@ -1045,6 +1045,23 @@ class ChatViewModel(
                     override fun recent(limit: Int) = container.database.logDao().recent(limit)
                     override suspend fun clear() = container.database.logDao().clear()
                 }
+            // Without root Android exposes memory through ActivityManager and storage
+            // through StatFs; CPU and per-process RAM are not readable, so none is invented.
+            override fun usageProvider(): () -> ir.shopmanager.agent.self.ResourceUsage = {
+                val activity = appContext.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val memory = android.app.ActivityManager.MemoryInfo().also { info -> activity?.getMemoryInfo(info) }
+                val runtime = Runtime.getRuntime()
+                val stat = android.os.StatFs(appContext.filesDir.absolutePath)
+                ir.shopmanager.agent.self.ResourceUsage(
+                    availableMemoryBytes = memory.availMem,
+                    totalMemoryBytes = memory.totalMem,
+                    appHeapLimitBytes = runtime.maxMemory(),
+                    appHeapUsedBytes = runtime.totalMemory() - runtime.freeMemory(),
+                    freeDiskBytes = stat.availableBytes,
+                    totalDiskBytes = stat.totalBytes,
+                    lowMemory = memory.lowMemory,
+                )
+            }
         }
         fun base() = buildAgentTools(
             services = services,

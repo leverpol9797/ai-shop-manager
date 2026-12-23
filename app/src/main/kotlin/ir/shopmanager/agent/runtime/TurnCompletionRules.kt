@@ -30,6 +30,13 @@ object TurnCompletionRules {
         "پاسخ مدل خالی بود و چیزی برای نمایش وجود ندارد. می‌توانی «تلاش دوباره» را بزنی یا سؤال را دقیق‌تر بپرسی."
 
     /**
+     * Persian notice for a turn that ran tools but never wrote a final answer (the case of a
+     * webfetch whose result never came back to the model as text).
+     */
+    const val TOOL_ONLY_TURN_NOTICE: String =
+        "ابزار اجرا شد ولی مدل پاسخ نهایی نداد. نتیجهٔ ابزار در بالا آمده؛ می‌توانی «تلاش دوباره» را بزنی."
+
+    /**
      * The assistant text the UI must append when the turn completes, or null when it already has
      * the reply.
      *
@@ -40,15 +47,22 @@ object TurnCompletionRules {
         finalText.takeIf { streamingText.isBlank() && it.isNotBlank() }
 
     /**
-     * The notice to append when a completed turn left the transcript unchanged, or null when
-     * something visible already came out of it.
+     * The notice to append when a completed turn left no assistant answer, or null when the
+     * model already said something.
+     *
+     * A turn that shows a tool card but no text still needs a notice: the user asked a question
+     * and only sees the tool's output, not an answer. A turn with a failure row needs none (the
+     * error is already visible).
      *
      * @param hasVisibleText whether the live buffer (or an appended reply) shows assistant text.
      * @param hasToolCard whether a tool card was added or updated during the turn.
      * @param hasError whether a failure row was added during the turn.
      */
-    fun emptyTurnNotice(hasVisibleText: Boolean, hasToolCard: Boolean, hasError: Boolean): String? =
-        EMPTY_TURN_NOTICE.takeIf { !hasVisibleText && !hasToolCard && !hasError }
+    fun emptyTurnNotice(hasVisibleText: Boolean, hasToolCard: Boolean, hasError: Boolean): String? = when {
+        hasVisibleText || hasError -> null
+        hasToolCard -> TOOL_ONLY_TURN_NOTICE
+        else -> EMPTY_TURN_NOTICE
+    }
 
     /**
      * Persian notice for a tool call that the live event stream never reported but the settled
