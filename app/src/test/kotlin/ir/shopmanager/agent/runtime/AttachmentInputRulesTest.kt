@@ -72,6 +72,19 @@ class AttachmentInputRulesTest {
     }
 
     @Test
+    fun `the runtime image cap matches the downscale target`() {
+        // The compressor targets the model cap minus a margin, so a downscaled image is never
+        // rejected here; if the runtime cap changes, this pins the mismatch.
+        assertEquals(4 * 1024 * 1024, AttachmentInputRules.MAX_MODEL_IMAGE_BYTES)
+        assertNull(
+            AttachmentInputRules.imageRejectionMessage(
+                "image/png",
+                (ir.shopmanager.data.local.ImageCompressionPolicy.DEFAULT_TARGET_BYTES).toInt(),
+            ),
+        )
+    }
+
+    @Test
     fun `one mappable attachment is enough to send the message`() {
         assertNull(AttachmentInputRules.unmappableAttachmentMessage(listOf("image/gif", "image/png"), hasText = false))
     }

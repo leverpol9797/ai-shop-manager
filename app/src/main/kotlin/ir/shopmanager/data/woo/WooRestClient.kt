@@ -257,6 +257,9 @@ private fun JsonObject.toProduct(): Product {
         manageStock = this["manage_stock"]?.jsonPrimitive?.booleanOrNull ?: false,
         imageUrl = this["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("src")?.jsonPrimitive?.contentOrNull,
         type = this["type"]?.jsonPrimitive?.contentOrNull ?: "simple",
+        description = this["description"]?.jsonPrimitive?.contentOrNull
+            ?: this["short_description"]?.jsonPrimitive?.contentOrNull ?: "",
+        status = this["status"]?.jsonPrimitive?.contentOrNull ?: "",
     )
 }
 

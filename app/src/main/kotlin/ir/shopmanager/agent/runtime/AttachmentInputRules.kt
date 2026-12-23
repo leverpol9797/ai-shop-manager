@@ -30,7 +30,9 @@ object AttachmentInputRules {
     /**
      * Largest image the runtime can carry. Its `ModelImage` rejects anything above
      * `MAX_MODEL_IMAGE_BYTES` (4 MiB, `agent-runtime/.../spi/model/ModelClient.kt`), while the
-     * attachment store accepts up to 10 MiB.
+     * attachment store now accepts up to the configured
+     * [ir.shopmanager.data.local.SystemLimits.ATTACHMENT_MAX_IMAGE_MB] (20 MB by default), so
+     * [ir.shopmanager.data.local.ImageCompressor] brings an image under this cap before sending.
      */
     const val MAX_MODEL_IMAGE_BYTES: Int = 4 * 1024 * 1024
 

@@ -151,68 +151,113 @@ class OpenAiCompatibleClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
+    /** Single-key form, kept for existing callers; delegates to the list overload. */
+    suspend fun listModels(baseUrl: String, apiKey: String): Outcome<List<String>> =
+        listModels(baseUrl, listOf(apiKey))
+
     /**
      * Fetches the model list from an OpenAI-compatible `{base}/models` endpoint.
      * Both http and https are accepted; http is meant for local relays on the same network.
+     *
+     * With several [apiKeys] a 401/403/429 response retries the request once per remaining key
+     * (see [KeyRotator]); the last error is returned when every key failed. A non-blank
+     * [relayUrl] replaces the provider host with the relay (see [endpointFor]).
      */
-    suspend fun listModels(baseUrl: String, apiKey: String): Outcome<List<String>> = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val endpoint = endpoint(baseUrl, "models") ?: return@withContext Outcome.Err(AppError.InvalidUrl())
+    suspend fun listModels(
+        baseUrl: String,
+        apiKeys: List<String>,
+        relayUrl: String = "",
+    ): Outcome<List<String>> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val endpoint = endpointFor(baseUrl, relayUrl, "models") ?: return@withContext Outcome.Err(AppError.InvalidUrl())
         logger?.i("Agent", "list models from ${endpoint.host}")
-        val request = Request.Builder()
-            .url(endpoint)
-            .header("Authorization", "Bearer $apiKey")
-            .get()
-            .build()
-        try {
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    logger?.e("Agent", "models HTTP ${response.code}")
-                    return@withContext Outcome.Err(httpError(response.code))
+        val rotator = KeyRotator(apiKeys)
+        while (true) {
+            val apiKey = rotator.current() ?: return@withContext Outcome.Err(AppError.Unauthorized("کلید API تنظیم نشده است."))
+            val request = Request.Builder()
+                .url(endpoint)
+                .header("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        logger?.e("Agent", "models HTTP ${response.code} (${rotator.positionLabel()})")
+                        if (!rotator.onFailure(response.code)) {
+                            return@withContext Outcome.Err(httpError(response.code))
+                        }
+                    } else {
+                        val data = runCatching { json.parseToJsonElement(body).jsonObject["data"]?.jsonArray }.getOrNull()
+                            ?: return@withContext Outcome.Err(AppError.Parse())
+                        val names = data.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }.distinct().sorted()
+                        return@withContext if (names.isEmpty()) Outcome.Err(AppError.NotFound("فهرست مدل‌ها خالی بود.")) else Outcome.Ok(names)
+                    }
                 }
-                val data = runCatching { json.parseToJsonElement(body).jsonObject["data"]?.jsonArray }.getOrNull()
-                    ?: return@withContext Outcome.Err(AppError.Parse())
-                val names = data.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }.distinct().sorted()
-                if (names.isEmpty()) Outcome.Err(AppError.NotFound("فهرست مدل‌ها خالی بود.")) else Outcome.Ok(names)
+            } catch (e: IOException) {
+                logger?.e("Agent", "models I/O error", e)
+                return@withContext Outcome.Err(AppError.Network())
             }
-        } catch (e: IOException) {
-            logger?.e("Agent", "models I/O error", e)
-            Outcome.Err(AppError.Network())
         }
+        @Suppress("UNREACHABLE_CODE")
+        Outcome.Err(AppError.Unknown())
     }
 
-    /** One tiny non-streaming request to distinguish bad key, bad URL, bad model and quota errors. */
-    suspend fun probe(baseUrl: String, apiKey: String, model: String): ProviderEvent = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val url = endpoint(baseUrl, "chat/completions")?.toString() ?: return@withContext ProviderEvent.Failed("آدرس سرویس مدل معتبر نیست.")
-        if (apiKey.isBlank()) return@withContext ProviderEvent.Failed("کلید API خالی است.")
-        logger?.i("Agent", "probe model=$model keySet=${apiKey.isNotBlank()}")
+    /** Single-key form, kept for existing callers; delegates to the list overload. */
+    suspend fun probe(baseUrl: String, apiKey: String, model: String): ProviderEvent =
+        probe(baseUrl, listOf(apiKey), model)
+
+    /**
+     * One tiny non-streaming request to distinguish bad key, bad URL, bad model and quota errors.
+     *
+     * With several [apiKeys] a 401/403/429 response is retried with the next key (see
+     * [KeyRotator]); the failure of the last key is reported. A non-blank [relayUrl] replaces
+     * the provider host with the relay (see [endpointFor]).
+     */
+    suspend fun probe(
+        baseUrl: String,
+        apiKeys: List<String>,
+        model: String,
+        relayUrl: String = "",
+    ): ProviderEvent = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val url = endpointFor(baseUrl, relayUrl, "chat/completions")?.toString()
+            ?: return@withContext ProviderEvent.Failed("آدرس سرویس مدل معتبر نیست.")
+        if (apiKeys.all { it.isBlank() }) return@withContext ProviderEvent.Failed("کلید API خالی است.")
+        logger?.i("Agent", "probe model=$model keys=${apiKeys.size}")
         val payload = buildJsonObject {
             put("model", model)
             put("max_tokens", 8)
             putJsonArray("messages") { add(buildJsonObject { put("role", "user"); put("content", "سلام") }) }
         }
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $apiKey")
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        try {
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (response.isSuccessful) {
-                    logger?.i("Agent", "probe ok")
-                    ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, "اتصال سرویس مدل برقرار است."))
-                } else {
-                    logger?.e("Agent", "probe HTTP ${response.code}")
-                    ProviderEvent.Failed(httpErrorMessage(response.code, body) + " (HTTP ${response.code})")
+        val rotator = KeyRotator(apiKeys)
+        while (true) {
+            val apiKey = rotator.current() ?: return@withContext ProviderEvent.Failed("کلید API خالی است.")
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        logger?.i("Agent", "probe ok")
+                        return@withContext ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, "اتصال سرویس مدل برقرار است."))
+                    }
+                    logger?.e("Agent", "probe HTTP ${response.code} (${rotator.positionLabel()})")
+                    if (!rotator.onFailure(response.code)) {
+                        return@withContext ProviderEvent.Failed(httpErrorMessage(response.code, body) + " (HTTP ${response.code})")
+                    }
                 }
+            } catch (e: IOException) {
+                logger?.e("Agent", "probe I/O error", e)
+                return@withContext ProviderEvent.Failed(ProviderErrors.networkMessageFa(e.message))
             }
-        } catch (e: IOException) {
-            logger?.e("Agent", "probe I/O error", e)
-            ProviderEvent.Failed(ProviderErrors.networkMessageFa(e.message))
         }
+        @Suppress("UNREACHABLE_CODE")
+        ProviderEvent.Failed("کلید API سرویس مدل نامعتبر است.")
     }
 
+    /** Single-key form, kept for existing callers; delegates to the list overload. */
     fun chat(
         baseUrl: String,
         apiKey: String,
@@ -220,8 +265,24 @@ class OpenAiCompatibleClient(
         messages: List<ChatMessage>,
         tools: List<ToolSpec>,
         temperature: Double = 0.3,
+    ): Flow<ProviderEvent> = chat(baseUrl, listOf(apiKey), model, messages, tools, temperature)
+
+    /**
+     * Streams one chat completion. With several [apiKeys] a 401/403/429 response is retried
+     * with the next key before anything was emitted (see [KeyRotator]); once text or tool calls
+     * have been streamed a retry would duplicate them, so the failure is reported instead.
+     * A non-blank [relayUrl] replaces the provider host with the relay (see [endpointFor]).
+     */
+    fun chat(
+        baseUrl: String,
+        apiKeys: List<String>,
+        model: String,
+        messages: List<ChatMessage>,
+        tools: List<ToolSpec>,
+        temperature: Double = 0.3,
+        relayUrl: String = "",
     ): Flow<ProviderEvent> = flow {
-        val url = endpoint(baseUrl, "chat/completions")?.toString() ?: run {
+        val url = endpointFor(baseUrl, relayUrl, "chat/completions")?.toString() ?: run {
             emit(ProviderEvent.Failed("آدرس سرویس مدل معتبر نیست."))
             return@flow
         }
@@ -246,51 +307,64 @@ class OpenAiCompatibleClient(
                 put("tool_choice", "auto")
             }
         }
-        logger?.i("Agent", "chat model=$model tools=${tools.size} history=${messages.size}")
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $apiKey")
-            .header("Accept", "text/event-stream")
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
+        logger?.i("Agent", "chat model=$model tools=${tools.size} history=${messages.size} keys=${apiKeys.size}")
+        val rotator = KeyRotator(apiKeys)
 
         val text = StringBuilder()
         val calls = LinkedHashMap<Int, MutableCall>()
-        try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val err = response.body?.string().orEmpty().take(400)
-                    logger?.e("Agent", "provider HTTP ${response.code}")
-                    emit(ProviderEvent.Failed(httpErrorMessage(response.code, err)))
-                    return@use
-                }
-                val source = response.body?.source() ?: run {
-                    emit(ProviderEvent.Failed("پاسخ خالی از سرویس مدل."))
-                    return@use
-                }
-                while (!source.exhausted()) {
-                    val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.removePrefix("data:").trim()
-                    if (data == "[DONE]") break
-                    val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                    val choice = chunk["choices"]?.let { c -> (c as? JsonArray)?.firstOrNull()?.jsonObject } ?: continue
-                    val delta = choice["delta"]?.jsonObject ?: continue
-                    delta["content"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let {
-                        text.append(it)
-                        emit(ProviderEvent.TextDelta(it))
+        while (true) {
+            val apiKey = rotator.current() ?: run {
+                emit(ProviderEvent.Failed("کلید API سرویس مدل نامعتبر است."))
+                return@flow
+            }
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
+                .header("Accept", "text/event-stream")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val err = response.body?.string().orEmpty().take(400)
+                        logger?.e("Agent", "provider HTTP ${response.code} (${rotator.positionLabel()})")
+                        val canRetry = text.isEmpty() && calls.isEmpty() && rotator.onFailure(response.code)
+                        if (!canRetry) {
+                            emit(ProviderEvent.Failed(httpErrorMessage(response.code, err)))
+                            return@flow
+                        }
+                        return@use
                     }
-                    delta["tool_calls"]?.let { tc -> (tc as? JsonArray)?.forEach { parseToolCallDelta(it.jsonObject, calls) } }
+                    val source = response.body?.source() ?: run {
+                        emit(ProviderEvent.Failed("پاسخ خالی از سرویس مدل."))
+                        return@flow
+                    }
+                    while (!source.exhausted()) {
+                        val line = source.readUtf8Line() ?: break
+                        if (!line.startsWith("data:")) continue
+                        val data = line.removePrefix("data:").trim()
+                        if (data == "[DONE]") break
+                        val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                        val choice = chunk["choices"]?.let { c -> (c as? JsonArray)?.firstOrNull()?.jsonObject } ?: continue
+                        val delta = choice["delta"]?.jsonObject ?: continue
+                        delta["content"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let {
+                            text.append(it)
+                            emit(ProviderEvent.TextDelta(it))
+                        }
+                        delta["tool_calls"]?.let { tc -> (tc as? JsonArray)?.forEach { parseToolCallDelta(it.jsonObject, calls) } }
+                    }
+                    val finalCalls = calls.entries.sortedBy { it.key }.mapNotNull { (_, c) ->
+                        val name = c.name ?: return@mapNotNull null
+                        ToolCall(id = c.id ?: "call_${c.index}", name = name, argumentsJson = c.args.toString().ifBlank { "{}" })
+                    }
+                    emit(ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, text.toString(), finalCalls)))
+                    return@flow
                 }
+            } catch (e: IOException) {
+                logger?.e("Agent", "provider I/O error", e)
+                emit(ProviderEvent.Failed(ProviderErrors.networkMessageFa(e.message)))
+                return@flow
             }
-            val finalCalls = calls.entries.sortedBy { it.key }.mapNotNull { (_, c) ->
-                val name = c.name ?: return@mapNotNull null
-                ToolCall(id = c.id ?: "call_${c.index}", name = name, argumentsJson = c.args.toString().ifBlank { "{}" })
-            }
-            emit(ProviderEvent.AssistantDone(ChatMessage(Role.Assistant, text.toString(), finalCalls)))
-        } catch (e: IOException) {
-            logger?.e("Agent", "provider I/O error", e)
-            emit(ProviderEvent.Failed(ProviderErrors.networkMessageFa(e.message)))
         }
     }.flowOn(Dispatchers.IO)
 
@@ -303,14 +377,25 @@ class OpenAiCompatibleClient(
         fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { call.args.append(it) }
     }
 
-    /** Joins base URL and path; accepts http/https, normalizes a missing scheme to https. */
+    /**
+     * Joins base URL and path; accepts http/https, normalizes a missing scheme to https.
+     *
+     * When [relayUrl] is non-blank the relay is used as the host instead of [baseUrl]: a relay
+     * is an OpenAI-compatible forwarder (like a Cloudflare or Vercel relay), so the request path
+     * (`chat/completions`, `models`) and the `Authorization: Bearer <provider key>` header stay
+     * exactly the same and only the target host changes. The relay URL goes through the same
+     * validation as the provider URL (trimmed, http/https, a missing scheme becomes https).
+     */
+    private fun endpointFor(baseUrl: String, relayUrl: String, path: String): okhttp3.HttpUrl? =
+        endpoint(relayUrl.ifBlank { baseUrl }, path)
+
+    /** Parses one base URL and appends [path], keeping any path the user configured (e.g. /v1). */
     private fun endpoint(baseUrl: String, path: String): okhttp3.HttpUrl? {
         val raw = baseUrl.trim().trimEnd('/')
         if (raw.isEmpty()) return null
         val withScheme = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
         val base = withScheme.toHttpUrlOrNull() ?: return null
         if (base.scheme == "http") logger?.w("Agent", "plain http endpoint for model service: ${base.host}")
-        // Keep whatever path the user configured (e.g. /v1) and append only the endpoint path.
         return base.newBuilder().addPathSegments(path).build()
     }
 

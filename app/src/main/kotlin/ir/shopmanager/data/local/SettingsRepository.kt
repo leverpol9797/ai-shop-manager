@@ -8,6 +8,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 
 private val Context.dataStore by preferencesDataStore(name = "shop_settings")
 
@@ -28,6 +31,12 @@ data class ShopSettings(
     val calendar: String = "jalali",
     val providerBaseUrl: String = "https://api.openai.com/v1",
     val providerModel: String = "gpt-4o-mini",
+    /**
+     * Optional relay host for model requests (an OpenAI-compatible forwarder). Empty means the
+     * provider base URL is used directly. The relay never carries its own key: the provider key
+     * stays in [ir.shopmanager.data.secure.SecretStore] and is sent in the Authorization header.
+     */
+    val relayUrl: String = "",
     val darkTheme: Boolean = false,
     val agentEnabled: Boolean = true,
     val mcpServerUrl: String = "",
@@ -60,6 +69,9 @@ data class ShopSettings(
     val providerTextAttachmentChars: Int = 20_000,
     val kmpInputTextChars: Int = 20_000,
     val chatAttachmentTextChars: Int = 20_000,
+
+    /** Cap for a stored image attachment, see [SystemLimits.ATTACHMENT_MAX_IMAGE_MB]. */
+    val attachmentMaxImageMb: Int = 20,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -70,7 +82,11 @@ class SettingsRepository(private val context: Context) {
         val calendar = stringPreferencesKey("calendar")
         val providerBaseUrl = stringPreferencesKey("provider_base_url")
         val providerModel = stringPreferencesKey("provider_model")
+        val providerRelayUrl = stringPreferencesKey("provider_relay_url")
         val darkTheme = booleanPreferencesKey("dark_theme")
+
+        /** Selected models of one profile; the value is a JSON array string. */
+        fun selectedModels(profileId: Long) = stringPreferencesKey("selected_models_$profileId")
         val agentEnabled = booleanPreferencesKey("agent_enabled")
         val mcpServerUrl = stringPreferencesKey("mcp_server_url")
         val mcpServerName = stringPreferencesKey("mcp_server_name")
@@ -91,6 +107,7 @@ class SettingsRepository(private val context: Context) {
             calendar = p[Keys.calendar] ?: "jalali",
             providerBaseUrl = p[Keys.providerBaseUrl] ?: "https://api.openai.com/v1",
             providerModel = p[Keys.providerModel] ?: "gpt-4o-mini",
+            relayUrl = p[Keys.providerRelayUrl] ?: "",
             darkTheme = p[Keys.darkTheme] ?: false,
             agentEnabled = p[Keys.agentEnabled] ?: true,
             mcpServerUrl = p[Keys.mcpServerUrl] ?: "",
@@ -118,6 +135,31 @@ class SettingsRepository(private val context: Context) {
     suspend fun setProvider(baseUrl: String, model: String) = edit {
         it[Keys.providerBaseUrl] = baseUrl.trim(); it[Keys.providerModel] = model.trim()
     }
+
+    /**
+     * Sets the relay host used for model requests (empty clears it). Only the URL is stored:
+     * a relay key is never kept here, the provider key from the Keystore is reused.
+     */
+    suspend fun setRelay(url: String) = edit {
+        val clean = url.trim()
+        if (clean.isEmpty()) it.remove(Keys.providerRelayUrl) else it[Keys.providerRelayUrl] = clean
+    }
+
+    /**
+     * Stores the models the user selected for one provider profile as a JSON array string.
+     * Values are trimmed, blanks dropped and duplicates removed; an empty list means
+     * "all models" and clears the entry.
+     */
+    suspend fun setSelectedModels(profileId: Long, models: List<String>) = edit {
+        val clean = normalizeModelIds(models)
+        if (clean.isEmpty()) it.remove(Keys.selectedModels(profileId))
+        else it[Keys.selectedModels(profileId)] = encodeModelIds(clean)
+    }
+
+    /** Selected models of one profile; an empty list means "all models". */
+    fun selectedModels(profileId: Long): Flow<List<String>> = context.dataStore.data.map { p ->
+        decodeModelIds(p[Keys.selectedModels(profileId)])
+    }
     suspend fun setDarkTheme(dark: Boolean) = edit { it[Keys.darkTheme] = dark }
     suspend fun setAgentEnabled(enabled: Boolean) = edit { it[Keys.agentEnabled] = enabled }
     suspend fun setTerminalEnabled(enabled: Boolean) = edit { it[Keys.terminalEnabled] = enabled }
@@ -140,4 +182,27 @@ class SettingsRepository(private val context: Context) {
     suspend fun resetSystemLimits() = edit { prefs ->
         for (spec in SystemLimits.all) prefs.remove(Keys.systemLimits.getValue(spec.id))
     }
+}
+
+/**
+ * Cleans a model-id list: trims each entry, drops blanks and keeps the first occurrence.
+ * Pure so it can be unit-tested without Android.
+ */
+fun normalizeModelIds(models: List<String>): List<String> =
+    models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+/** Encodes model ids as a JSON array string. */
+fun encodeModelIds(models: List<String>): String =
+    Json.encodeToString(ListSerializer(String.serializer()), normalizeModelIds(models))
+
+/**
+ * Decodes the stored JSON array. Anything unreadable (null, old format, corrupted file)
+ * becomes an empty list, which means "all models".
+ */
+fun decodeModelIds(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    val parsed = runCatching {
+        Json.decodeFromString(ListSerializer(String.serializer()), raw)
+    }.getOrNull() ?: return emptyList()
+    return normalizeModelIds(parsed)
 }

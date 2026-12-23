@@ -42,3 +42,11 @@
 - APIهای App Server/Protocol در Runtime رسمی آزمایشی‌اند.
 - `.flog` فرمت پایدار اعلام‌شده است، اما API Kotlin ممکن است بین نسخه‌ها تغییر کند.
 - قبل از مهاجرت، Sessionهای فعلی (Room) باید Export/Import شوند.
+
+## پچ ورودی تصویر (273c816)
+
+**مشکل (در commit پین‌شدهٔ 273c816):** تصویرهای کاربر (`InputPart.Image`) عملاً دور ریخته می‌شوند: `TurnAdmission.extractInputText` فقط `InputPart.Text` را نگه می‌دارد، `KernelEvent.TurnStarted` فیلد تصویری ندارد، و `SessionProjector` پیام کاربر را بدون تصویر (`ModelMessage.images`) بازسازی می‌کند؛ در حالی که لایهٔ wire (OpenAI) از قبل `ModelMessage.images` را به‌صورت `image_url` (data URL) سریال می‌کند.
+
+**راه‌حل موقت:** پچ `runtime-patches/0001-image-input.patch` که CI بعد از clone کردن runtime اعمال می‌کند (`git apply --check` سپس `git apply`؛ شکست = توقف build). این پچ حداقلی است و فقط مسیر سازگار با OpenAI را هدف می‌گیرد: بایت‌های تصویر به‌صورت blobِ content-addressed در storeٔ سشن منتشر می‌شوند و ref آن‌ها (`SessionAttachmentRef`: sha256/mediaType/byteSize/logicalName) داخل `TurnStarted` ذخیره می‌شود؛ digest پذیرش نوبت sha256+mime تصویر را هم شامل می‌شود؛ projector blobها را می‌خواند و `ModelMessage(role="user", images=...)` می‌سازد. API عمومی (`InputPart.Image`/`TurnInput`) تغییر نمی‌کند، پس کد اپ (`KmpAgentRuntime`) نیازی به تغییر ندارد.
+
+**به‌روزرسانی هنگام تغییر `RUNTIME_SHA`:** runtime جدید را در یک کپی تمیز clone کن، `git apply --check/apply` پچ را امتحان کن. اگر conflict خورد: با `git apply -3` یا rebase دستی رفع کن، سپس diff جدید را جایگزین `runtime-patches/0001-image-input.patch` کن و دوباره `--check` بگیر. اگر upstream خودش پشتیبانی تصویر را اضافه کرد، پچ و گام CI را حذف کن (این بخش را هم به‌روز کن).

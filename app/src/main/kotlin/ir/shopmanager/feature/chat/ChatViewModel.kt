@@ -15,15 +15,13 @@ import ir.shopmanager.agent.DaoAuditRecorder
 import ir.shopmanager.agent.MessageAttachment
 import ir.shopmanager.agent.OpenAiCompatibleClient
 import ir.shopmanager.agent.PendingApproval
-import ir.shopmanager.agent.ProviderEvent
+import ir.shopmanager.agent.ProviderErrors
 import ir.shopmanager.agent.Role
-import ir.shopmanager.agent.ToolExecutor
 import ir.shopmanager.agent.approval.ApprovalManager
 import ir.shopmanager.agent.buildAgentTools
 import ir.shopmanager.agent.profile.AgentProfile
 import ir.shopmanager.agent.self.AppEnvironment
 import ir.shopmanager.agent.self.terminalAvailable
-import ir.shopmanager.agent.skill.SkillCatalog
 import ir.shopmanager.agent.mcp.McpAgentTools
 import ir.shopmanager.agent.runtime.KmpAgentRuntime
 import ir.shopmanager.agent.runtime.TurnCompletionRules
@@ -36,6 +34,8 @@ import ir.shopmanager.data.local.McpServerEntity
 import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.AgentSessionEntity
 import ir.shopmanager.data.local.AttachmentPolicy
+import ir.shopmanager.data.local.ImageCompressionPolicy
+import ir.shopmanager.data.local.ImageCompressor
 import ir.shopmanager.data.local.AttachmentRef
 import ir.shopmanager.data.local.ShopSettings
 import ir.shopmanager.data.secure.SecretStore
@@ -151,6 +151,12 @@ data class ChatUi(
     val items: List<ChatItem> = emptyList(),
     val streaming: String = "",
     val running: Boolean = false,
+    /**
+     * Title of the conversation that owns [running] when it is not the visible one, so the
+     * composer can say «در حال اجرا در گفتگوی دیگر» instead of looking stuck. Null when the
+     * visible conversation owns the turn (or nothing runs).
+     */
+    val runningSessionTitle: String? = null,
     val pendingApproval: PendingApproval? = null,
     val notConfigured: Boolean = false,
     val availableModels: List<String> = emptyList(),
@@ -229,6 +235,11 @@ class ChatViewModel(
      * Model context of the conversation currently shown. A running turn never touches it: it
      * works on its own [RunningTurn.history] snapshot, so [openSession] may swap this list while
      * a turn of another conversation is still running.
+     *
+     * Written on the main dispatcher only: every caller ([send], [retry], [openSession],
+     * [newSession] and the turn's sink) runs in [viewModelScope], so no lock is needed for the
+     * list itself; [sessionHistoryMutex] only orders the suspending load/replace against a
+     * finished turn's persistence.
      */
     private val history = mutableListOf<ChatMessage>()
 
@@ -299,10 +310,11 @@ class ChatViewModel(
     /**
      * Binds the approval manager to the conversation that owns the visible dialog: the running
      * turn's conversation while one runs (the user may have switched away), else the visible one.
-     * Grants are scoped per conversation inside the manager, so this never shares them.
+     * Grants are scoped per conversation inside the manager, so this never shares them. A turn
+     * whose conversation was deleted is skipped: it no longer has a conversation to ask for.
      */
     private fun bindApprovalScope() {
-        approvals.startSession(runningTurn?.sessionId ?: _ui.value.sessionId)
+        approvals.startSession(runningTurn?.takeIf { !it.abandoned }?.sessionId ?: _ui.value.sessionId)
     }
 
     /** Short turn id correlating the log lines of one UI turn; never contains user data. */
@@ -331,7 +343,12 @@ class ChatViewModel(
                 val displayName = runCatching { queryDisplayName(uri) }.getOrNull()
                 runCatching {
                     resolver.openInputStream(uri)?.use { input ->
-                        container.attachmentStore.save(input, displayName, mimeType)
+                        container.attachmentStore.save(
+                            input,
+                            displayName,
+                            mimeType,
+                            maxImageBytes = AttachmentPolicy.maxImageBytes(settings.attachmentMaxImageMb),
+                        )
                     }
                 }.getOrNull()
             }
@@ -398,6 +415,9 @@ class ChatViewModel(
         // cancels. Its runtime and history are no longer needed by the new conversation, but
         // the runtime is only released once the turn has finished (see the turn's cleanup).
         val previousSessionId = _ui.value.sessionId
+        // Invalidates an open that is still loading the previous conversation: its rows must not
+        // land in the fresh conversation's empty history.
+        sessionOpenGeneration++
         history.clear()
         lastUserText = null
         lastUserPending = emptyList()
@@ -411,8 +431,13 @@ class ChatViewModel(
             modelsError = _ui.value.modelsError,
             activeToolCount = _ui.value.activeToolCount,
             mcpConnectedCount = _ui.value.mcpConnectedCount,
-            // A turn of another conversation may still run: the stop control must stay reachable.
+            // A turn of another conversation may still run: the stop control must stay
+            // reachable and must say which conversation it would stop.
             running = isTurnRunning(),
+            runningSessionTitle = runningTurn?.title,
+            // Its approval dialog stays open too: it belongs to the running turn's
+            // conversation, not to the new one (the collector keeps it up to date).
+            pendingApproval = _ui.value.pendingApproval,
         )
         // A new conversation starts from scratch: grants of the previous one must not leak in.
         // While a turn of another conversation runs, its scope stays bound (see bindApprovalScope).
@@ -436,16 +461,11 @@ class ChatViewModel(
                 val stored = container.sessionStore.loadHistory(session.id)
                 // A newer open (or a deleted session) won the race: do not install stale rows.
                 if (generation != sessionOpenGeneration) return@withLock
-                history.clear()
-                history.addAll(stored)
                 // Attachments are not rehydrated into history (their bytes would blow the request
                 // size); the persisted metadata is enough to show chips for the old messages.
                 val storedAttachments: Map<Long, List<StoredAttachment>> = runCatching {
                     container.sessionStore.loadStoredAttachments(session.id)
                 }.getOrDefault(emptyMap())
-                // Retry re-sends this content as-is (it already contains inlined file text), so the
-                // pending list stays empty: re-queuing the files would duplicate their content.
-                lastUserText = stored.lastOrNull { it.role == Role.User }?.content
                 // Rebuild the visible transcript from the full model history: assistant tool calls
                 // become tool cards (paired with their tool results), so an agent reply is never lost
                 // just because its text was empty.
@@ -454,6 +474,17 @@ class ChatViewModel(
                 val userAttachments: List<List<AttachmentRef>> = container.database.agentDao().messages(session.id)
                     .filter { it.role == STORED_ROLE_USER }
                     .map { row -> storedAttachments[row.id].orEmpty().map { it.toAttachmentRef() } }
+                // The loads above suspend: a newer open (or a fresh conversation) may have won
+                // the race since the first check, and the rows of this one are stale then.
+                if (generation != sessionOpenGeneration) return@withLock
+                // Installed only after the last check, so a stale load can overwrite neither the
+                // visible history nor the retry text.
+                history.clear()
+                history.addAll(stored)
+                // Retry re-sends this content as-is (it already contains inlined file text), so
+                // the pending list stays empty: re-queuing the files would duplicate their
+                // content.
+                lastUserText = stored.lastOrNull { it.role == Role.User }?.content
                 val items = buildList {
                     val pendingCalls = ArrayDeque<String>()
                     var userIndex = 0
@@ -495,8 +526,10 @@ class ChatViewModel(
                     sessionId = session.id,
                     items = liveTurn?.items?.toList() ?: items,
                     streaming = liveTurn?.streaming.orEmpty(),
-                    // The stop control stays available while a turn of another conversation runs.
+                    // The stop control stays available while a turn of another conversation
+                    // runs; its title tells the user which conversation it would stop.
                     running = isTurnRunning(),
+                    runningSessionTitle = runningTurn?.takeIf { it.sessionId != session.id }?.title,
                 )
                 // Switching conversations drops the previous one's "always" grants, unless a
                 // turn of another conversation is still running: its dialog stays its own.
@@ -528,7 +561,10 @@ class ChatViewModel(
             }
         }
         viewModelScope.launch {
-            container.sessionStore.deleteSession(session.id)
+            // Deleting and the possible switch to a new conversation are serialized with a
+            // finished turn's persistence: otherwise the turn's replace could re-create the
+            // rows this delete just removed (or the delete could cut its saved history).
+            sessionHistoryMutex.withLock { container.sessionStore.deleteSession(session.id) }
             _ui.value = _ui.value.copy(sessionCounts = _ui.value.sessionCounts - session.id)
             if (session.id == _ui.value.sessionId) newSession()
         }
@@ -599,7 +635,8 @@ class ChatViewModel(
         }
         val binary = pending.mapNotNull { ref: AttachmentRef ->
             if (!ref.isImageAttachment()) return@mapNotNull null
-            val bytes: ByteArray = container.attachmentStore.readBytes(ref) ?: run {
+            val cap = AttachmentPolicy.maxImageBytes(settings.attachmentMaxImageMb)
+            val raw: ByteArray = container.attachmentStore.readBytes(ref, maxImageBytes = cap) ?: run {
                 container.logger.w("Chat", "$turnTag image dropped mime=${ref.mimeType}: bytes unreadable")
                 return@mapNotNull null
             }
@@ -607,8 +644,8 @@ class ChatViewModel(
             // provider, which compare exact strings.
             val mime = AttachmentPolicy.normalize(ref.mimeType)
             // Size and type only: never the content or the path.
-            container.logger.i("Chat", "$turnTag image attached mime=$mime bytes=${bytes.size}")
-            MessageAttachment(mime, bytes, ref.fileName)
+            container.logger.i("Chat", "$turnTag image attached mime=$mime bytes=${raw.size}")
+            MessageAttachment(mime, raw, ref.fileName)
         }
         // Metadata only: never the message text or the file contents.
         container.logger.i(
@@ -619,8 +656,9 @@ class ChatViewModel(
         )
         val userMessage = ChatMessage(Role.User, content, attachments = binary)
         // The visible conversation gets the user message now (retry and openSession read it);
-        // the turn then works on its own snapshot from here on, because the visible history
-        // belongs to the conversation on screen and openSession may replace it while it runs.
+        // the turn forks its snapshot right after, and from then on works on that copy only,
+        // because the visible history belongs to the conversation on screen and openSession
+        // may replace it while the turn runs.
         history.add(userMessage)
         val turn = RunningTurn(
             sessionId = sessionId,
@@ -631,6 +669,16 @@ class ChatViewModel(
             items = _ui.value.items.toMutableList(),
         )
         runningTurn = turn
+        // The composer of every conversation shows the running state (one turn at a time), with
+        // the title of the conversation that owns the turn when the user is looking elsewhere.
+        _ui.value = _ui.value.copy(
+            running = true,
+            runningSessionTitle = turn.title.takeIf {
+                !TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)
+            },
+            streaming = "",
+            notConfigured = false,
+        )
         lastUserText = text
         // Remembered so «تلاش دوباره» can rebuild the exact same message after a failure.
         lastUserPending = pending
@@ -641,16 +689,24 @@ class ChatViewModel(
         // The message is on its way: the files stay in the store (the persisted message
         // references them) but leave the composer so they are not sent twice.
         _pendingAttachments.value = emptyList()
-        _ui.value = _ui.value.copy(running = true, streaming = "", notConfigured = false)
 
         turn.job = viewModelScope.launch {
-            // The user message is saved by this coroutine, not in a separate one: a detached
-            // insert could land after the full-history replace at the end of the turn and
-            // duplicate the message (or re-create the rows it just wrote).
-            runCatching { container.sessionStore.saveMessage(sessionId, userMessage) }
             val extra = mutableListOf<AgentTool>()
             val openClients = mutableListOf<McpClient>()
             try {
+            // Oversized photos are shrunk to the model's input cap here, where a coroutine is
+            // available. Only the turn's own snapshot and the persisted row get the smaller
+            // copy: the visible history may already belong to another conversation.
+            var outgoing = userMessage
+            val compressed = compressAttachments(userMessage.attachments)
+            if (compressed !== userMessage.attachments) {
+                outgoing = userMessage.copy(attachments = compressed)
+                turn.history[turn.history.lastIndex] = outgoing
+            }
+            // The user message is saved by this coroutine, not in a separate one: a detached
+            // insert could land after the full-history replace at the end of the turn and
+            // duplicate the message (or re-create the rows it just wrote).
+            runCatching { container.sessionStore.saveMessage(turn.sessionId, outgoing) }
             for (server in enabledMcpServers) {
                 val headerName = server.headerName?.takeIf { it.isNotBlank() }
                 val headerValue = headerName?.let { container.secretStore.get(McpServerRepository.headerKey(server.id)) }
@@ -679,30 +735,28 @@ class ChatViewModel(
             }
             lastExtraTools = extra
             val tools = buildTools(extra, apiKey)
-            _ui.value = _ui.value.copy(activeToolCount = tools.size)
+            // The badge describes the visible conversation's next send, so a turn of another
+            // conversation must not overwrite it after the user switched away.
+            if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) {
+                _ui.value = _ui.value.copy(activeToolCount = tools.size)
+            }
             // Counts and engine only: no message text, no tool schemas.
             container.logger.i(
                 "Chat",
-                "$turnTag turn start session=$sessionId tools=${tools.size} engine=kmp",
+                "$turnTag turn start session=${turn.sessionId} tools=${tools.size} engine=kmp",
             )
             // The gate of this turn is bound to the conversation it was started in: if the user
-            // switches while it runs, its approval requests are denied instead of being matched
-            // against the new conversation's grants.
+            // switches while it runs, its requests are denied instead of being matched against
+            // the new conversation's grants (ApprovalManager scopes grants per conversation).
             val turnGate = object : ApprovalGate {
                 override suspend fun request(approval: PendingApproval): ApprovalDecision =
-                    approvals.request(approval, sessionId)
+                    approvals.request(approval, turn.sessionId)
             }
-            // One recorder for both engines: every executed tool call lands in the audit table
-            // exactly once, whether the local harness or the KMP runtime dispatched it.
+            // One recorder for the only engine: every executed tool call lands in the audit table
+            // exactly once, whether the KMP runtime or a tool provider dispatched it.
             val auditRecorder: AuditRecorder = DaoAuditRecorder(container.database.auditDao())
-            val executor = ToolExecutor(
-                tools = tools.associateBy { it.name },
-                gate = turnGate,
-                recorder = auditRecorder,
-                logger = container.logger,
-            )
-            // Engine choice: the KMP Agent Runtime is the only engine; the local harness is no
-            // longer selectable (see part A).
+            // Tool execution belongs to the runtime (it owns the executor and the gate); the
+            // ViewModel only builds the tool list and the approval gate.
             val openToolCards = ArrayDeque<Int>()
             val sink = TurnSink { update ->
                 when (update) {
@@ -736,8 +790,10 @@ class ChatViewModel(
                         if (missing != null) {
                             turn.items += ChatItem.Assistant(missing)
                             turn.streaming = ""
-                            mirrorTurn(turn)
                         }
+                        // The reply is complete: mirror the settled transcript, so the visible
+                        // conversation does not keep a stale streaming bubble.
+                        mirrorTurn(turn, items = true)
                     }
                 }
             }
@@ -754,7 +810,7 @@ class ChatViewModel(
             // One runtime per conversation (not per turn): its durable session keeps the
             // history, so later turns send only the new message instead of the whole
             // transcript. A different session, base URL, model or key replaces it.
-            val runtime = runtimeFor(RuntimeKey(sessionId, settings.providerBaseUrl, _selectedModel.value, apiKey), auditRecorder)
+            val runtime = runtimeFor(RuntimeKey(turn.sessionId, settings.providerBaseUrl, turn.model, apiKey), auditRecorder)
             runtime.approvalGate = turnGate
             // Stamp this turn's id on the runtime lines; the runtime itself is reused.
             runtime.turnTag = turnTag
@@ -773,51 +829,65 @@ class ChatViewModel(
                 turn.items += ChatItem.Assistant(finalText)
                 turn.streaming = ""
             }
-            // Saved into the turn's OWN conversation, whichever session is visible now: the
-            // transcript shown on screen may already belong to another one (openSession replaced
-            // it), and the turn owns nothing but its snapshot. Even a failed turn is saved: the
-            // user's message and whatever the agent produced must survive, and the error is in
-            // the transcript. The whole conversation, tool calls included, is replaced at once.
-            if (turn.abandoned) {
-                container.logger.i("Chat", "${turn.tag} turn of $sessionId finished after its session was deleted; result discarded")
-            } else {
-                sessionHistoryMutex.withLock {
-                    persistFullHistory(sessionId, turn.history)
-                    runCatching { container.sessionStore.trim(sessionId) }
-                    // The visible conversation belongs to this turn again if the user came back
-                    // to it: reinstall its history and transcript.
-                    if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, sessionId)) {
-                        history.clear()
-                        history.addAll(turn.history)
-                        _ui.value = _ui.value.copy(items = turn.items.toList(), streaming = "")
-                    }
-                }
-                runCatching { container.sessionStore.touchSession(sessionId, turn.title, turn.model) }
-                if (!TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, sessionId)) {
-                    // The user is elsewhere: keep the result in its own session and only note it.
-                    container.logger.i("Chat", "${turn.tag} turn of $sessionId finished while another session is open; saved to $sessionId")
-                }
+            // The result is saved by the finally (it must happen even when the turn is stopped
+            // in this window or crashes); only the log line about the visible session stays here.
+            if (!TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) {
+                container.logger.i("Chat", "${turn.tag} turn of ${turn.sessionId} finished while another session is open; saving to ${turn.sessionId}")
             }
             container.logger.i(
                 "Chat",
-                "${turn.tag} turn end session=$sessionId status=${if (turn.job?.isCancelled == true) "cancelled" else "done"} " +
+                "${turn.tag} turn end session=${turn.sessionId} status=${if (turn.job?.isCancelled == true) "cancelled" else "done"} " +
                     "produced=${turn.producedMessages} items=${turn.items.size} visible=${_ui.value.sessionId}",
             )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // The stop button (or the ViewModel leaving) ends the turn; its partial result is
+                // saved by the finally below and rethrown to keep cancellation semantics.
+                throw e
+            } catch (e: Exception) {
+                // The runtime reports its own failures through the sink; this catches everything
+                // outside it (MCP setup, persistence, transcript helpers) so a crash can neither
+                // escape the turn nor leave the composer locked. No message content in the log:
+                // an exception text may embed a provider response body.
+                container.logger.e("Chat", "${turn.tag} turn failed ${e::class.simpleName}: ${ProviderErrors.sanitizedForLog(e.message.orEmpty())}")
+                appendTurnItem(turn, ChatItem.Error("اجرای این نوبت با خطا متوقف شد؛ جزئیات در رویدادها ثبت شد."))
             } finally {
-                // Runs also on cancellation: the turn record must never outlive its job, or the
-                // next send would be refused forever.
+                // Runs also on cancellation and after an unexpected exception: neither the turn
+                // record nor its flags may outlive the job, or the next send would be refused
+                // forever and the composer would stay locked.
                 openClients.forEach { runCatching { it.close() } }
+                // Keep whatever text was streamed so far in the turn's transcript.
+                flushTurnStreaming(turn)
+                // Save the turn's own snapshot even when it was stopped or crashed: the user
+                // message and the partial answer of THIS conversation must survive, and the
+                // visible one may already be another conversation. NonCancellable, so a stop
+                // cannot abort the replace halfway, and guarded so a failing save can never
+                // skip the flag reset below.
+                withContext(NonCancellable) {
+                    runCatching { persistTurn(turn) }.onFailure {
+                        container.logger.e("Chat", "${turn.tag} saving the turn failed ${it::class.simpleName}")
+                    }
+                }
+                // A dialog of this turn must not outlive it: after a cancel or a crash its gate
+                // could still be suspended on an approval the user can no longer mean.
+                withContext(NonCancellable) { runCatching { approvals.cancelAll("پایان نوبت") } }
                 // A switch happened while this turn ran: its runtime no longer belongs to the
                 // visible conversation. Released before the turn is cleared, so no new turn can
                 // pick it up in between (releaseRuntime is safe in a cancelled coroutine).
-                if (_ui.value.sessionId != sessionId) releaseRuntime()
+                if (_ui.value.sessionId != turn.sessionId) releaseRuntime()
                 if (runningTurn === turn) runningTurn = null
                 // The dialog of the finished turn is gone: the visible conversation owns the
                 // approval scope again (this also drops the turn conversation's grants).
                 approvals.startSession(_ui.value.sessionId)
+                val ownsVisible = TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)
                 _ui.value = _ui.value.copy(
                     running = isTurnRunning(),
-                    streaming = if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, sessionId)) "" else _ui.value.streaming,
+                    // Cleared together with the turn: a later conversation must not claim it.
+                    runningSessionTitle = runningTurn
+                        ?.takeIf { !TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, it.sessionId) }
+                        ?.title,
+                    streaming = if (ownsVisible) "" else _ui.value.streaming,
+                    // The visible transcript includes the text flushed above.
+                    items = if (ownsVisible) turn.items.toList() else _ui.value.items,
                 )
             }
         }
@@ -863,11 +933,6 @@ class ChatViewModel(
         }
     }
 
-    /** [releaseRuntime] for non-suspend callers (session switch); the next turn waits for it. */
-    private fun releaseRuntimeAsync() {
-        viewModelScope.launch { releaseRuntime() }
-    }
-
     /**
      * Stops the running turn. Both the runtime's interrupt and the job cancellation happen in a
      * [NonCancellable] block: the runtime executes the turn decoupled from this collector, so it
@@ -898,8 +963,9 @@ class ChatViewModel(
             }
         }
         // Keep the partial answer visible instead of dropping it when the user stops the run.
+        // `running`/`streaming` are not reset here: the turn's finally owns them, so the composer
+        // stays locked until the runtime actually stopped and a new send cannot be silently dropped.
         turn?.let { flushTurnStreaming(it) }
-        _ui.value = _ui.value.copy(running = false, streaming = "")
     }
 
     /**
@@ -978,11 +1044,28 @@ class ChatViewModel(
     }
 
     /**
-     * Whether a turn is running in [sessionId] (the visible one or another): a second turn is
-     * never admitted, because the KMP runtime is one session-bound instance and [history] has a
-     * single owner.
+     * Shrinks image attachments to [ImageCompressionPolicy.DEFAULT_TARGET_BYTES] (the runtime's
+     * per-image cap) and returns the same list instance when nothing changed, so the caller can
+     * skip the copy and the extra save. Text attachments pass through untouched.
      */
-    private fun isRunning(sessionId: String): Boolean = runningTurn?.sessionId == sessionId
+    private suspend fun compressAttachments(attachments: List<MessageAttachment>): List<MessageAttachment> {
+        if (attachments.none { it.mimeType.startsWith("image/") }) return attachments
+        val compressor = ImageCompressor()
+        var changed = false
+        val out = attachments.map { attachment ->
+            if (!attachment.mimeType.startsWith("image/")) return@map attachment
+            val smaller = compressor.compress(attachment.bytes, attachment.mimeType) ?: return@map attachment
+            if (smaller.size == attachment.bytes.size) return@map attachment
+            changed = true
+            container.logger.i(
+                "Chat",
+                "image downscaled mime=${attachment.mimeType} from=${attachment.bytes.size} to=${smaller.size}",
+            )
+            // Not a data class: there is no copy(), so the same fields are rebuilt explicitly.
+            MessageAttachment(attachment.mimeType, smaller, attachment.fileName)
+        }
+        return if (changed) out else attachments
+    }
 
     private fun appendItem(item: ChatItem) {
         _ui.value = _ui.value.copy(items = _ui.value.items + item)
@@ -992,10 +1075,16 @@ class ChatViewModel(
     // They write to the RunningTurn only, and mirror into the UI when its conversation is the
     // visible one, so a turn of another session can never paint into the open transcript.
 
-    /** Mirrors the turn's stream buffer and running flag into the UI it owns. */
-    private fun mirrorTurn(turn: RunningTurn) {
+    /**
+     * Mirrors the turn's stream buffer into the UI it owns, and with [items] its whole
+     * transcript (used when a reply completes and the settled items replace the live bubble).
+     */
+    private fun mirrorTurn(turn: RunningTurn, items: Boolean = false) {
         if (!TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) return
-        _ui.value = _ui.value.copy(streaming = turn.streaming)
+        _ui.value = _ui.value.copy(
+            streaming = turn.streaming,
+            items = if (items) turn.items.toList() else _ui.value.items,
+        )
     }
 
     private fun appendTurnItem(turn: RunningTurn, item: ChatItem) {
@@ -1052,6 +1141,33 @@ class ChatViewModel(
                 s.id to runCatching { container.database.agentDao().messages(s.id).size }.getOrDefault(0)
             }
             _ui.value = _ui.value.copy(sessionCounts = counts)
+        }
+    }
+
+    /**
+     * Persists the finished (or stopped, or failed) turn into its own conversation and, when
+     * that conversation is the visible one, reinstalls its transcript.
+     *
+     * Serialized with [openSession] by [sessionHistoryMutex]: an open that read the rows before
+     * this replace must not install its stale copy afterwards. A turn whose conversation was
+     * deleted is skipped, so it cannot re-create the deleted rows.
+     */
+    private suspend fun persistTurn(turn: RunningTurn) {
+        if (turn.abandoned) {
+            container.logger.i("Chat", "${turn.tag} turn of ${turn.sessionId} ended after its session was deleted; result discarded")
+            return
+        }
+        sessionHistoryMutex.withLock {
+            persistFullHistory(turn.sessionId, turn.history)
+            runCatching { container.sessionStore.trim(turn.sessionId) }
+            runCatching { container.sessionStore.touchSession(turn.sessionId, turn.title, turn.model) }
+            // The user may have come back to this conversation: reinstall its history and
+            // transcript, now that the persisted view is the complete one.
+            if (TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)) {
+                history.clear()
+                history.addAll(turn.history)
+                _ui.value = _ui.value.copy(items = turn.items.toList())
+            }
         }
     }
 

@@ -147,6 +147,16 @@ fun ProductDetailSheet(
             HorizontalDivider()
 
             DetailRow("نوع محصول", productTypeLabelFa(shown.type))
+            if (shown.status.isNotBlank()) {
+                DetailRow("وضعیت", ir.shopmanager.data.woo.ProductStatus.labelFa(shown.status))
+            }
+            if (shown.description.isNotBlank()) {
+                Text(
+                    shown.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (shown.isVariation) {
                 DetailRow("تنوع محصول", "از محصول والد")
                 DetailRow("شناسه محصول والد", shown.parentId?.toString() ?: "—")
@@ -162,7 +172,7 @@ fun ProductDetailSheet(
                 ) {
                     Icon(Icons.Filled.Edit, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("ویرایش قیمت/موجودی")
+                    Text("ویرایش محصول")
                 }
             }
 

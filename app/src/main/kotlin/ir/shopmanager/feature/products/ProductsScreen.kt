@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +48,8 @@ import ir.shopmanager.ui.MessageState
 
 /**
  * Product search with a debounced query field, loading/empty/error states and
- * pull-to-refresh over the last results. Tapping a row opens the detail sheet.
+ * pull-to-refresh over the last results. Tapping a row opens the detail sheet;
+ * the FAB opens the same sheet empty for creating a product.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,6 +59,7 @@ fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
     }
     val ui by vm.ui.collectAsStateWithLifecycle()
     var selected by remember { mutableStateOf<Product?>(null) }
+    var creating by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
@@ -132,6 +136,14 @@ fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
                 }
             }
         }
+        if (settings.storeUrl.isNotBlank()) {
+            ExtendedFloatingActionButton(
+                onClick = { creating = true },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                text = { Text("افزودن محصول") },
+            )
+        }
         selected?.let { product ->
             ProductDetailSheet(
                 product = product,
@@ -146,6 +158,19 @@ fun ProductsScreen(container: AppContainer, settings: ShopSettings) {
                     selected = updated
                     vm.onProductUpdated(updated)
                 },
+            )
+        }
+        if (creating) {
+            ProductEditSheet(
+                product = null,
+                container = container,
+                storeUrl = settings.storeUrl,
+                currency = settings.currency,
+                onSaved = { created ->
+                    creating = false
+                    vm.onProductUpdated(created)
+                },
+                onDismiss = { creating = false },
             )
         }
     }

@@ -303,6 +303,16 @@ object SystemLimits {
         max = 1_000_000,
     )
 
+    val ATTACHMENT_MAX_IMAGE_MB = SystemLimitSpec(
+        id = "attachment_max_image_mb",
+        group = SystemLimitGroup.Attachments,
+        labelFa = "سقف حجم پیوست تصویری (مگابایت)",
+        hintFa = "بیشترین حجم تصویری که هنگام پیوست کردن پذیرفته می‌شود؛ تصویرهای بزرگ‌تر پیش از ارسال به مدل کوچک می‌شوند.",
+        default = 20,
+        min = 1,
+        max = 100,
+    )
+
     /** Every limit, in the order the system settings screen shows them. */
     val all: List<SystemLimitSpec> = listOf(
         CONTEXT_MAX_CHARS,
@@ -329,6 +339,7 @@ object SystemLimits {
         PROVIDER_TEXT_ATTACHMENT_CHARS,
         KMP_INPUT_TEXT_CHARS,
         CHAT_ATTACHMENT_TEXT_CHARS,
+        ATTACHMENT_MAX_IMAGE_MB,
     )
 
     /** The spec with [id], or null when the id is unknown. */
@@ -361,6 +372,7 @@ fun ShopSettings.systemValue(spec: SystemLimitSpec): Long = when (spec.id) {
     SystemLimits.PROVIDER_TEXT_ATTACHMENT_CHARS.id -> providerTextAttachmentChars.toLong()
     SystemLimits.KMP_INPUT_TEXT_CHARS.id -> kmpInputTextChars.toLong()
     SystemLimits.CHAT_ATTACHMENT_TEXT_CHARS.id -> chatAttachmentTextChars.toLong()
+    SystemLimits.ATTACHMENT_MAX_IMAGE_MB.id -> attachmentMaxImageMb.toLong()
     else -> error("limit not mapped to a settings field: ${spec.id}")
 }
 
@@ -395,6 +407,7 @@ fun ShopSettings.withSystemValue(spec: SystemLimitSpec, value: Long): ShopSettin
         SystemLimits.PROVIDER_TEXT_ATTACHMENT_CHARS.id -> copy(providerTextAttachmentChars = safe.toInt())
         SystemLimits.KMP_INPUT_TEXT_CHARS.id -> copy(kmpInputTextChars = safe.toInt())
         SystemLimits.CHAT_ATTACHMENT_TEXT_CHARS.id -> copy(chatAttachmentTextChars = safe.toInt())
+        SystemLimits.ATTACHMENT_MAX_IMAGE_MB.id -> copy(attachmentMaxImageMb = safe.toInt())
         else -> error("limit not mapped to a settings field: ${spec.id}")
     }
 }

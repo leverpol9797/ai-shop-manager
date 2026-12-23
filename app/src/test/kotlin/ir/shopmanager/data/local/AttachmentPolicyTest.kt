@@ -80,6 +80,50 @@ class AttachmentPolicyTest {
     }
 
     @Test
+    fun `validate honours a custom image cap`() {
+        val twentyMb = 20L * 1024 * 1024
+
+        // The default cap is unchanged, so older callers keep their behaviour.
+        assertNull(AttachmentPolicy.validate("image/png", AttachmentPolicy.MAX_IMAGE_BYTES))
+        assertNull(AttachmentPolicy.validate("image/png", twentyMb, twentyMb))
+        assertNotNull(AttachmentPolicy.validate("image/png", twentyMb + 1, twentyMb))
+        // A bigger configured cap accepts what the old 10 MiB cap rejected.
+        assertNotNull(AttachmentPolicy.validate("image/png", AttachmentPolicy.MAX_IMAGE_BYTES + 1))
+        assertNull(
+            AttachmentPolicy.validate(
+                "image/png",
+                AttachmentPolicy.MAX_IMAGE_BYTES + 1,
+                AttachmentPolicy.MAX_IMAGE_BYTES + 1,
+            ),
+        )
+        // The text cap is not affected by the image cap: a tiny image cap still accepts text
+        // within MAX_TEXT_BYTES, and a huge one does not raise the text cap.
+        assertNull(AttachmentPolicy.validate("text/plain", 1_000L, 1L))
+        assertNotNull(AttachmentPolicy.validate("text/plain", AttachmentPolicy.MAX_TEXT_BYTES + 1, Long.MAX_VALUE))
+    }
+
+    @Test
+    fun `image rejection message names the configured cap in persian digits`() {
+        val message = AttachmentPolicy.validate("image/png", 21L * 1024 * 1024, 20L * 1024 * 1024)
+
+        assertEquals("حجم عکس نباید بیشتر از ۲۰ مگابایت باشد.", message)
+    }
+
+    @Test
+    fun `validate rejects a non positive image cap instead of silently accepting everything`() {
+        assertNotNull(AttachmentPolicy.validate("image/png", 1L, 0L))
+    }
+
+    @Test
+    fun `maxImageBytes turns the configured megabytes into a byte cap`() {
+        assertEquals(20L * 1024 * 1024, AttachmentPolicy.maxImageBytes(20))
+        assertEquals(1L * 1024 * 1024, AttachmentPolicy.maxImageBytes(1))
+        // Non-positive field values fall back to the constant instead of blocking every image.
+        assertEquals(AttachmentPolicy.MAX_IMAGE_BYTES, AttachmentPolicy.maxImageBytes(0))
+        assertEquals(AttachmentPolicy.MAX_IMAGE_BYTES, AttachmentPolicy.maxImageBytes(-5))
+    }
+
+    @Test
     fun `safeFileName strips path traversal and control chars`() {
         val fromDots = AttachmentPolicy.safeFileName("../../etc/passwd", "text/plain", id)
         assertTrue(fromDots.contains('/').not())

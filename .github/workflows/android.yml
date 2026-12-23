@@ -34,6 +34,21 @@ jobs:
           git checkout --quiet "$RUNTIME_SHA"
           git log -1 --format='runtime %h %s'
 
+      # Local fixes the pinned runtime needs (see runtime-patches/README.md). A patch that no
+      # longer applies fails the build here instead of silently dropping image input.
+      - name: Apply runtime patches
+        run: |
+          cd third_party/kmp-agent-runtime
+          shopt -s nullglob
+          patches=(../../runtime-patches/*.patch)
+          if [ ${#patches[@]} -eq 0 ]; then echo "no runtime patches"; exit 0; fi
+          for patch in "${patches[@]}"; do
+            echo "applying $patch"
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+          git diff --stat
+
       - name: Ensure SDK platform 36
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"

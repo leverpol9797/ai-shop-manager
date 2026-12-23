@@ -202,6 +202,64 @@ interface ProviderProfileDao {
     suspend fun delete(id: Long)
 }
 
+/**
+ * One stock-affecting operation, recorded after a successful WooCommerce write (or a sync/manual
+ * import). WooCommerce stays the stock source of truth: this is a local history, never a stock
+ * value the app decrements on its own.
+ *
+ * [idempotencyKey] is UNIQUE, so replaying the same operation (same product, before/after values
+ * and actor) inserts nothing and the duplicate is detectable from the insert's `-1` result.
+ * [stockBefore]/[stockAfter] are the values the store reported around the write when known.
+ * [type] is one of [InventoryEntryType] and [source] one of [InventorySource] (plain strings so
+ * the table needs no type converters).
+ */
+@Entity(
+    tableName = "inventory_ledger",
+    indices = [
+        Index(value = ["idempotencyKey"], unique = true),
+        Index("productId"),
+        Index("sku"),
+        Index("createdAt"),
+    ],
+)
+data class InventoryLedgerEntry(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val productId: Long,
+    val variationId: Long? = null,
+    val sku: String,
+    /** Signed change applied to stock; negative removes stock. */
+    val delta: Int,
+    val type: String,
+    val source: String,
+    val refOrderId: Long? = null,
+    val actor: String,
+    val reason: String? = null,
+    val createdAt: Long,
+    val idempotencyKey: String,
+    val stockBefore: Int? = null,
+    val stockAfter: Int? = null,
+)
+
+/** Ledger access. [insert] returns the new row id or -1 when the idempotency key already exists. */
+@Dao
+interface InventoryLedgerDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(entry: InventoryLedgerEntry): Long
+
+    @Query("SELECT * FROM inventory_ledger ORDER BY createdAt DESC, id DESC LIMIT :limit")
+    fun recent(limit: Int = 100): Flow<List<InventoryLedgerEntry>>
+
+    @Query("SELECT * FROM inventory_ledger WHERE sku = :sku ORDER BY createdAt DESC, id DESC")
+    suspend fun bySku(sku: String): List<InventoryLedgerEntry>
+
+    /** All rows of one product, oldest first, so reconciliation can replay the deltas. */
+    @Query("SELECT * FROM inventory_ledger WHERE productId = :productId ORDER BY createdAt ASC, id ASC")
+    suspend fun byProduct(productId: Long): List<InventoryLedgerEntry>
+
+    @Query("SELECT COALESCE(SUM(delta), 0) FROM inventory_ledger WHERE productId = :productId")
+    suspend fun sumDelta(productId: Long): Int
+}
+
 @Database(
     entities = [
         AuditEntry::class,
@@ -210,8 +268,9 @@ interface ProviderProfileDao {
         AgentMessageEntity::class,
         McpServerEntity::class,
         ProviderProfileEntity::class,
+        InventoryLedgerEntry::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 abstract class ShopDatabase : RoomDatabase() {
@@ -220,6 +279,7 @@ abstract class ShopDatabase : RoomDatabase() {
     abstract fun agentDao(): AgentDao
     abstract fun mcpServerDao(): McpServerDao
     abstract fun providerProfileDao(): ProviderProfileDao
+    abstract fun inventoryLedgerDao(): InventoryLedgerDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -266,6 +326,36 @@ abstract class ShopDatabase : RoomDatabase() {
         val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE agent_message ADD COLUMN attachmentsJson TEXT")
+            }
+        }
+
+        /**
+         * Adds the inventory ledger. The idempotency key is UNIQUE at the schema level, so a
+         * replayed operation cannot create a second row even if two writers race.
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `inventory_ledger` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`productId` INTEGER NOT NULL, " +
+                        "`variationId` INTEGER, " +
+                        "`sku` TEXT NOT NULL, " +
+                        "`delta` INTEGER NOT NULL, " +
+                        "`type` TEXT NOT NULL, " +
+                        "`source` TEXT NOT NULL, " +
+                        "`refOrderId` INTEGER, " +
+                        "`actor` TEXT NOT NULL, " +
+                        "`reason` TEXT, " +
+                        "`createdAt` INTEGER NOT NULL, " +
+                        "`idempotencyKey` TEXT NOT NULL, " +
+                        "`stockBefore` INTEGER, " +
+                        "`stockAfter` INTEGER)",
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_inventory_ledger_idempotencyKey` ON `inventory_ledger` (`idempotencyKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_ledger_productId` ON `inventory_ledger` (`productId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_ledger_sku` ON `inventory_ledger` (`sku`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_ledger_createdAt` ON `inventory_ledger` (`createdAt`)")
             }
         }
     }

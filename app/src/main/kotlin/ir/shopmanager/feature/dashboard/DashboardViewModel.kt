@@ -133,6 +133,14 @@ class DashboardViewModel(
         }
     }
 
+    /** Replaces one recent order after a confirmed status write, keeping order and keys. */
+    fun onOrderUpdated(order: OrderSummary) {
+        val current = _ui.value.orders
+        val index = current.indexOfFirst { it.id == order.id }
+        if (index < 0) return
+        _ui.value = _ui.value.copy(orders = current.toMutableList().apply { set(index, order) })
+    }
+
     private fun computeSetup(): SetupState {
         val secrets = container.secretStore
         return SetupState(

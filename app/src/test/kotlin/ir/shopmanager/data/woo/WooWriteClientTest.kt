@@ -168,4 +168,134 @@ class WooWriteClientTest {
         assertEquals("450000", check.currentValue)
         assertEquals(3, server.requestCount)
     }
+
+    @Test
+    fun `create product posts the mapped payload and confirms by read-back`() = runTest {
+        server.enqueue(json("""{"id":55,"name":"کتانی"}"""))
+        server.enqueue(json("""{"id":55,"name":"کتانی","regular_price":"450000","price":"450000","stock_quantity":4}"""))
+
+        val result = client().createProduct(
+            name = "  کتانی  ",
+            description = "کفش ورزشی",
+            price = "450000",
+            regularPrice = null,
+            stockQuantity = 4,
+            manageStock = true,
+            status = "publish",
+        )
+
+        assertTrue(result is Outcome.Ok)
+        assertEquals(55, (result as Outcome.Ok).value.id)
+
+        val post = server.takeRequest()
+        assertEquals("POST", post.method)
+        assertEquals("/wp-json/wc/v3/products", post.path)
+        val body = Json.parseToJsonElement(post.body.readUtf8()).jsonObject
+        assertEquals("کتانی", body["name"]?.toString()?.trim('"'))
+        assertEquals("simple", body["type"]?.toString()?.trim('"'))
+        assertEquals("publish", body["status"]?.toString()?.trim('"'))
+        assertEquals("کفش ورزشی", body["description"]?.toString()?.trim('"'))
+        assertEquals("450000", body["regular_price"]?.toString()?.trim('"'))
+        assertEquals("450000", body["price"]?.toString()?.trim('"'))
+        assertEquals("true", body["manage_stock"].toString())
+        assertEquals("4", body["stock_quantity"].toString())
+
+        val readBack = server.takeRequest()
+        assertEquals("GET", readBack.method)
+        assertEquals("/wp-json/wc/v3/products/55", readBack.path)
+    }
+
+    @Test
+    fun `create product rejects invalid input before any request`() = runTest {
+        val c = client()
+        val blankName = c.createProduct(" ", "", "100", null, null, false, "publish")
+        val badStatus = c.createProduct("کتانی", "", "100", null, null, false, "nope")
+        val badPrice = c.createProduct("کتانی", "", "abc", null, null, false, "publish")
+        val badStock = c.createProduct("کتانی", "", "100", null, -1, true, "publish")
+
+        for (result in listOf(blankName, badStatus, badPrice, badStock)) {
+            assertTrue(result is Outcome.Err)
+            assertTrue((result as Outcome.Err).error is AppError.Unknown)
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `create product with an unconfirmed read-back is an error`() = runTest {
+        server.enqueue(json("""{"id":55}"""))
+        // The store answers with a different name, so the creation is not trusted.
+        server.enqueue(json("""{"id":55,"name":"نام دیگر"}"""))
+
+        val result = client().createProduct("کتانی", "", "450000", null, null, false, "publish")
+
+        assertTrue(result is Outcome.Err)
+        assertEquals(WooWriteClient.PRODUCT_CREATE_UNCONFIRMED, (result as Outcome.Err).error.messageFa)
+    }
+
+    @Test
+    fun `details update writes only the requested fields`() = runTest {
+        server.enqueue(json("""{"id":11,"name":"کتانی","description":"قدیمی","status":"draft"}"""))
+        server.enqueue(json("""{"id":11}"""))
+        server.enqueue(json("""{"id":11,"name":"کتانی نو","description":"قدیمی","status":"draft"}"""))
+
+        val result = client().updateProductDetails(
+            productId = 11,
+            expectedName = "کتانی",
+            expectedDescription = null,
+            expectedStatus = null,
+            name = "کتانی نو",
+            description = null,
+            status = null,
+        )
+
+        assertTrue(result is Outcome.Ok)
+        val check = (result as Outcome.Ok).value
+        assertTrue(check.confirmed)
+
+        assertEquals("GET", server.takeRequest().method)
+        val put = server.takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals("/wp-json/wc/v3/products/11", put.path)
+        val body = Json.parseToJsonElement(put.body.readUtf8()).jsonObject
+        assertEquals(setOf("name"), body.keys)
+    }
+
+    @Test
+    fun `details update skips the PUT on a precondition mismatch`() = runTest {
+        server.enqueue(json("""{"id":11,"name":"کتانی","description":"","status":"draft"}"""))
+
+        val result = client().updateProductDetails(
+            productId = 11,
+            expectedName = "نام دیگر",
+            expectedDescription = null,
+            expectedStatus = null,
+            name = "کتانی نو",
+            description = null,
+            status = null,
+        )
+
+        assertTrue(result is Outcome.Ok)
+        val check = (result as Outcome.Ok).value
+        assertFalse(check.confirmed)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `payload helpers omit unset fields`() {
+        val create = createProductPayload(
+            name = "کتانی",
+            description = "",
+            price = "100",
+            regularPrice = "100",
+            stockQuantity = null,
+            manageStock = false,
+            status = "draft",
+        )
+        assertEquals(setOf("name", "type", "status", "regular_price", "price", "manage_stock"), create.keys)
+        assertFalse(create.containsKey("description"))
+        assertFalse(create.containsKey("stock_quantity"))
+
+        val details = detailsPayload(name = null, description = "توضیح", status = null)
+        assertEquals(setOf("description"), details.keys)
+    }
 }

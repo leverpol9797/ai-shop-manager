@@ -10,7 +10,11 @@ import cc.noharry.agent.RespondResult
 import cc.noharry.agent.TurnError
 import cc.noharry.agent.TurnErrorCodes
 import cc.noharry.agent.TurnInput
+import cc.noharry.agent.TurnOptions
 import cc.noharry.agent.TurnStatus
+import cc.noharry.agent.kit.subagent.AgentHostProfileCeiling
+import cc.noharry.agent.kit.subagent.AgentProfilePolicy
+import cc.noharry.agent.kit.subagent.SubagentToolProvider
 import cc.noharry.agent.model.OpenAiModelClient
 import cc.noharry.agent.runtime.DefaultAgentRuntime
 import cc.noharry.agent.runtime.RuntimeConfig
@@ -18,12 +22,19 @@ import cc.noharry.agent.session.AgentSession
 import cc.noharry.agent.session.ContextContribution
 import cc.noharry.agent.session.ContextContributor
 import cc.noharry.agent.session.SessionApprovalScope
+import cc.noharry.agent.session.SessionId
 import cc.noharry.agent.session.SessionItem
 import cc.noharry.agent.session.SessionOptions
+import cc.noharry.agent.session.SubagentHost
+import cc.noharry.agent.session.ToolPolicyDecision
+import cc.noharry.agent.session.ToolPolicyEvaluator
 import cc.noharry.agent.session.TurnEvent
 import cc.noharry.agent.session.TurnExecutionBinding
 import cc.noharry.agent.session.TurnHandle
+import cc.noharry.agent.session.TurnId
+import cc.noharry.agent.spi.RuntimeEffectKind
 import cc.noharry.agent.spi.ToolExecutionTrustLevel
+import cc.noharry.agent.spi.ToolProvider
 import cc.noharry.agent.spi.model.ModelImage
 import cc.noharry.agent.spi.model.ModelMessage
 import cc.noharry.agent.spi.reliability.RuntimeErrorCode
@@ -95,6 +106,13 @@ class KmpAgentRuntime(
      */
     private val subagentsEnabled: Boolean = true,
     /**
+     * Maximum nesting depth of subagents (1 = children only, no grandchildren). Clamped by the
+     * runtime to 1..2. Passed both to [RuntimeConfig] and to the tool provider.
+     */
+    private val maxSubagentDepth: Int = DEFAULT_MAX_SUBAGENT_DEPTH,
+    /** Maximum number of subagent turns running at once. Must be >= 1. */
+    private val maxConcurrentSubagents: Int = DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+    /**
      * Short correlation id of the UI turn (e.g. `turn=1a2b3c4d`) stamped on every log line this
      * adapter writes, so a runtime line can be matched with the ChatViewModel lines of the same
      * turn. Null keeps the old format. Set per turn because one runtime is reused.
@@ -152,6 +170,14 @@ class KmpAgentRuntime(
      */
     @Volatile
     private var pendingImages: List<ModelMessage> = emptyList()
+
+    /**
+     * App tools of the turn in progress. The child binding factory ([childBinding]) runs on the
+     * runtime's own coroutines, outside [runTurn]'s call stack, so it cannot receive them as
+     * parameters; it reads this snapshot instead. Set under [turnMutex] and cleared in the finally.
+     */
+    @Volatile
+    private var lastTurnTools: List<AgentTool> = emptyList()
 
     /**
      * Hands [pendingImages] to the runtime's prompt prefix. The runtime calls contributors once at
@@ -217,9 +243,32 @@ class KmpAgentRuntime(
                 // Images of this turn, delivered to the model through the contributor below; cleared
                 // per turn so a later turn never re-sends an earlier image.
                 pendingImages = imageMessagesOf(request.history)
+                lastTurnTools = request.tools
+                val toolProviders = mutableListOf<ToolProvider>(ShopToolProvider(request.tools, recorder = recorder))
+                if (subagentsEnabled) {
+                    toolProviders += SubagentToolProvider(
+                        host = subagentHost,
+                        // The preset-aware factory is used (not childBindingFactory) so the host
+                        // ceiling actually reaches the child binding: with only a plain factory the
+                        // resolved preset policy is computed and then dropped.
+                        presetBindingFactory = ::childBinding,
+                        maxDepthOverride = maxSubagentDepth,
+                        maxConcurrentOverride = maxConcurrentSubagents,
+                        // A child can never write, run shell commands or spawn more children in
+                        // this app, whatever preset the model asks for.
+                        hostCeiling = SUBAGENT_HOST_CEILING,
+                    )
+                }
                 val binding = TurnExecutionBinding(
-                    toolProviders = listOf(ShopToolProvider(request.tools, recorder = recorder)),
-                    providerTrustLevels = mapOf(ShopToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY),
+                    toolProviders = toolProviders,
+                    providerTrustLevels = mapOf(
+                        ShopToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY,
+                        SubagentToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY,
+                    ),
+                    // Never approve subagent tools automatically: the runtime's ASK policy sends
+                    // every acting call (spawn/steer/close are MUTATING) to the UI gate below.
+                    // await_subagent/list_subagents are read-only and run without a prompt, like
+                    // any other read-only tool.
                     approvalPolicy = ApprovalPolicy.ASK,
                     // The pinned runtime (273c816) never forwards InputPart.Image to the model: its
                     // only parts consumers keep InputPart.Text (TurnAdmission.kt:48,
@@ -260,6 +309,7 @@ class KmpAgentRuntime(
             } finally {
                 currentHandle = null
                 pendingImages = emptyList()
+                lastTurnTools = emptyList()
             }
         }
     }
@@ -342,13 +392,91 @@ class KmpAgentRuntime(
                         baseUrl = baseUrl,
                         stream = true,
                     ),
+                    // The subagent tools are not registered here: they are turn-scoped (see
+                    // runTurnLocked) because their approval risk depends on the app tool list of
+                    // the turn. The runtime itself is the SubagentHost that spawns the children.
                     toolProviders = listOf(ShopToolProvider(tools, recorder = recorder)),
+                    maxSubagentDepth = maxSubagentDepth,
+                    maxConcurrentSubagents = maxConcurrentSubagents,
                 ),
             )
             store = createdStore
             runtime = createdRuntime
             return createdRuntime
         }
+    }
+
+    /**
+     * [SubagentHost] the subagent tools call through. It resolves the live runtime lazily: the
+     * provider is built at turn start, but the runtime exists only once [openSession] created it,
+     * and [shutdown] may clear it later. Every call fails closed with a clear message when no
+     * runtime is live.
+     */
+    private val subagentHost: SubagentHost = object : SubagentHost {
+        private fun active(): DefaultAgentRuntime =
+            runtime ?: throw IllegalStateException("موتور عامل برای زیرعامل در دسترس نیست.")
+
+        override val maxSubagentDepth: Int get() = this@KmpAgentRuntime.maxSubagentDepth
+        override val maxConcurrentSubagents: Int get() = this@KmpAgentRuntime.maxConcurrentSubagents
+
+        override suspend fun spawnSubagent(
+            parentSessionId: SessionId,
+            callId: String,
+            prompt: String,
+            label: String?,
+            options: TurnOptions,
+            binding: TurnExecutionBinding?,
+            parentTurnId: TurnId?,
+            bindingFactory: (suspend (SessionId, TurnId?, SessionId, TurnId) -> TurnExecutionBinding?)?,
+        ) = active().spawnSubagent(parentSessionId, callId, prompt, label, options, binding, parentTurnId, bindingFactory)
+
+        override suspend fun awaitSubagent(parentSessionId: SessionId, childSessionId: SessionId) =
+            active().awaitSubagent(parentSessionId, childSessionId)
+
+        override suspend fun createChildSession(parentSessionId: SessionId, label: String?, options: SessionOptions) =
+            active().createChildSession(parentSessionId, label, options)
+
+        override suspend fun steerSubagent(parentSessionId: SessionId, childSessionId: SessionId, message: String) =
+            active().steerSubagent(parentSessionId, childSessionId, message)
+
+        override suspend fun closeSubagent(parentSessionId: SessionId, childSessionId: SessionId, reason: String) =
+            active().closeSubagent(parentSessionId, childSessionId, reason)
+
+        override suspend fun listSubagents(parentSessionId: SessionId) = active().listSubagents(parentSessionId)
+    }
+
+    /**
+     * Binding of a spawned child turn.
+     *
+     * A child is deliberately narrower than its parent: it gets only the app's read-only tools
+     * (the host ceiling also keeps it from writing, running shell or spawning more children), the
+     * same ASK policy and evaluator, and no subagent provider of its own. Its turn is not
+     * user-reachable, so nothing in it could answer an approval prompt; the evaluator denies any
+     * non-read-only call from a child before dispatch instead of hanging on one.
+     */
+    private suspend fun childBinding(
+        parentSessionId: SessionId,
+        parentTurnId: TurnId?,
+        childSessionId: SessionId,
+        childTurnId: TurnId,
+        policy: AgentProfilePolicy,
+    ): TurnExecutionBinding {
+        // Intersected with SUBAGENT_HOST_CEILING by the provider, so this is read-only already;
+        // the filter is an extra guard in case the ceiling ever changes.
+        val readOnlyTools = lastTurnTools.filter { it.risk == RiskLevel.Low }
+        logger?.i(
+            "KmpRuntime",
+            "${tagPrefix()}subagent child binding parent=$parentSessionId child=$childSessionId turn=$childTurnId " +
+                "preset=${policy.basePreset} write=${policy.allowWrite} shell=${policy.allowShell} " +
+                "spawn=${policy.canSpawn} readOnlyTools=${readOnlyTools.size}",
+        )
+        return TurnExecutionBinding(
+            toolProviders = listOf(ShopToolProvider(readOnlyTools, recorder = recorder)),
+            providerTrustLevels = mapOf(ShopToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY),
+            approvalPolicy = ApprovalPolicy.ASK,
+            toolPolicyEvaluator = childToolPolicy(readOnlyTools.mapTo(hashSetOf()) { it.name }),
+            contextContributors = listOf(pendingImageContributor),
+        )
     }
 
     /**
@@ -643,6 +771,68 @@ class KmpAgentRuntime(
 
         /** Default per-file cap for text attachments sent to the runtime; overridable per instance. */
         const val MAX_INPUT_TEXT_CHARS = 20_000
+
+        /**
+         * How deep subagents may nest: 1 means a child of the main session only, a child cannot
+         * spawn further children. The runtime's hard cap is 2 (RuntimeConfig.HARD_MAX_SUBAGENT_DEPTH).
+         *
+         * Deliberately a constant, not a [ir.shopmanager.data.local.SystemLimits] entry: the
+         * settings catalogue maps every spec onto a [ir.shopmanager.data.local.ShopSettings]
+         * field in SettingsRepository (which this change must not edit), and a user-tunable depth
+         * above 1 would let a child spawn grandchildren whose approvals nobody can answer.
+         */
+        const val DEFAULT_MAX_SUBAGENT_DEPTH: Int = 1
+
+        /** How many subagent turns may run at once in this session tree (runtime requires >= 1). */
+        const val DEFAULT_MAX_CONCURRENT_SUBAGENTS: Int = 2
+
+        /**
+         * Host capability ceiling for child subagents. This app runs its agent over shop data and
+         * an optional developer workspace, so a spawned child is kept read-only and non-recursive:
+         * no file writes, no shell, no further spawning, whatever preset the model requests.
+         */
+        private val SUBAGENT_HOST_CEILING = AgentHostProfileCeiling(
+            allowWrite = false,
+            allowShell = false,
+            allowSpawn = false,
+            maxSpawnDepth = 0,
+        )
+
+        /**
+         * Policy of a spawned child turn: only the read-only tools of the parent turn, and only
+         * those, are allowed; everything else is denied before dispatch.
+         *
+         * A child turn runs with `userReachable = false` (DefaultAgentRuntime.kt:217), so no
+         * approval raised there can ever reach the UI; asking would just leave the child waiting
+         * forever (its approval wait has no timeout unless the turn has a deadline). The decision
+         * is keyed on the exact tool names the child was given rather than on the runtime's
+         * effect kind, because [ShopToolProvider] descriptors declare no effect kind (UNKNOWN) and
+         * would otherwise be denied wholesale. The host ceiling already keeps the child from
+         * writing, shelling or spawning.
+         */
+        private fun childToolPolicy(allowedToolNames: Set<String>): ToolPolicyEvaluator =
+            ToolPolicyEvaluator { toolName, _, _, _, _ ->
+                if (toolName in allowedToolNames) {
+                    ToolPolicyDecision.Allow
+                } else {
+                    ToolPolicyDecision.Deny(
+                        "زیرعامل اجازهٔ اجرای ابزار «$toolName» را ندارد (فقط ابزارهای خواندنی).",
+                        "SUBAGENT_READ_ONLY",
+                    )
+                }
+            }
+
+        /** [childToolPolicy] for tests: the policy of a child that got [allowedToolNames]. */
+        internal suspend fun childPolicyDecision(
+            toolName: String,
+            allowedToolNames: Set<String>,
+        ): ToolPolicyDecision = childToolPolicy(allowedToolNames).evaluate(
+            toolName = toolName,
+            toolRisk = RuntimeEffectKind.UNKNOWN,
+            sourceTrust = ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY,
+            argumentsJson = "{}",
+            providerId = ShopToolProvider.DEFAULT_PROVIDER_ID,
+        )
 
         /** Persian text for the runtime error codes this adapter expects. */
         private val errorMessagesFa: Map<String, String> = buildMap {

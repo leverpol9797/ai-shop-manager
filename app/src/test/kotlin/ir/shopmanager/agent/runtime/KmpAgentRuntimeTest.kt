@@ -1,3 +1,5 @@
+@file:OptIn(cc.noharry.agent.spi.ExperimentalAgentRuntimeApi::class)
+
 package ir.shopmanager.agent.runtime
 
 import cc.noharry.agent.InputPart
@@ -133,6 +135,99 @@ class KmpAgentRuntimeTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    // --- subagent capability ----------------------------------------------------------------
+
+    /**
+     * The provider exposes exactly the five subagent tools. This is the contract the runtime's
+     * ToolDispatcher registers in the model's tool list, so a rename in the pinned runtime shows
+     * up here before the model silently loses a tool.
+     */
+    @Test
+    fun `subagent tool provider exposes the five lifecycle tools`() = runTest {
+        val host = NoopSubagentHost()
+        val provider = cc.noharry.agent.kit.subagent.SubagentToolProvider(host, maxDepthOverride = 1, maxConcurrentOverride = 2)
+
+        val names = provider.listTools().map { it.name }
+
+        assertEquals(
+            listOf("spawn_subagent", "await_subagent", "steer_subagent", "close_subagent", "list_subagents"),
+            names,
+        )
+        assertEquals("subagent", provider.providerId)
+    }
+
+    /**
+     * With the app's conservative settings a child cannot spawn a grandchild: the provider checks
+     * the depth of the calling session and refuses a spawn from a session one level deep.
+     */
+    @Test
+    fun `subagent depth 1 blocks a grandchild spawn`() = runTest {
+        val provider = cc.noharry.agent.kit.subagent.SubagentToolProvider(NoopSubagentHost(), maxDepthOverride = 1)
+        val parentCtx = context()
+        val childCtx = ToolCallContext(sessionId = "s-test:sub-1", runId = "run-2", requestId = "turn-2")
+
+        // The parent may spawn (the fake host accepts), but the child may not spawn again.
+        val fromChild = provider.callTool("spawn_subagent", """{"prompt":"nested"}""", childCtx)
+
+        assertFalse(fromChild.success)
+        assertTrue(fromChild.resultJson.contains("MAX_SUBAGENT_DEPTH_EXCEEDED"))
+        // Sanity: the same call from the parent is not blocked by depth.
+        assertTrue(provider.callTool("spawn_subagent", """{"prompt":"ok"}""", parentCtx).success)
+    }
+
+    /**
+     * Minimal host for the subagent tools. It records nothing: the tests above only exercise the
+     * provider's own name list and depth guard, which run before any host call.
+     */
+    private class NoopSubagentHost : cc.noharry.agent.session.SubagentHost {
+        override suspend fun spawnSubagent(
+            parentSessionId: cc.noharry.agent.session.SessionId,
+            callId: String,
+            prompt: String,
+            label: String?,
+            options: cc.noharry.agent.TurnOptions,
+            binding: cc.noharry.agent.session.TurnExecutionBinding?,
+            parentTurnId: cc.noharry.agent.session.TurnId?,
+            bindingFactory: (suspend (cc.noharry.agent.session.SessionId, cc.noharry.agent.session.TurnId?, cc.noharry.agent.session.SessionId, cc.noharry.agent.session.TurnId) -> cc.noharry.agent.session.TurnExecutionBinding?)?,
+        ): cc.noharry.agent.session.SubagentSpawnOutcome =
+            cc.noharry.agent.session.SubagentSpawnOutcome(
+                cc.noharry.agent.session.SessionId("${parentSessionId.value}:sub-1"),
+                "sub-1",
+            )
+
+        override suspend fun awaitSubagent(
+            parentSessionId: cc.noharry.agent.session.SessionId,
+            childSessionId: cc.noharry.agent.session.SessionId,
+        ): cc.noharry.agent.session.SubagentWaitOutcome? = null
+
+        // The spawn limit check counts active children before spawning.
+        override suspend fun listSubagents(
+            parentSessionId: cc.noharry.agent.session.SessionId,
+        ): List<cc.noharry.agent.session.SubagentInfo> = emptyList()
+    }
+
+    /**
+     * A child subagent turn has no user who could answer an approval, so its policy is
+     * fail-closed: only the exact read-only tools it was given pass, everything else is denied.
+     */
+    @Test
+    fun `child subagent policy allows only the tools it was given`() = runTest {
+        val allowed = setOf("products.search", "orders.recent")
+
+        assertEquals(
+            cc.noharry.agent.session.ToolPolicyDecision.Allow,
+            KmpAgentRuntime.childPolicyDecision("products.search", allowed),
+        )
+        val denied = KmpAgentRuntime.childPolicyDecision("products.update", allowed)
+        assertTrue(denied is cc.noharry.agent.session.ToolPolicyDecision.Deny)
+        assertEquals("SUBAGENT_READ_ONLY", (denied as cc.noharry.agent.session.ToolPolicyDecision.Deny).code)
+        // Nothing is allowed when the child got no tools at all.
+        assertTrue(
+            KmpAgentRuntime.childPolicyDecision("products.search", emptySet())
+                is cc.noharry.agent.session.ToolPolicyDecision.Deny,
+        )
     }
 
     @Test

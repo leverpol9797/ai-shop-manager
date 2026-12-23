@@ -24,7 +24,13 @@ import ir.shopmanager.agent.shop.WooWriteTools
 import ir.shopmanager.core.common.JalaliDate
 import ir.shopmanager.core.common.Outcome
 import ir.shopmanager.data.local.AuditEntry
+import ir.shopmanager.data.local.InventoryLedger
+import ir.shopmanager.data.local.InventoryLedgerEntry
 import ir.shopmanager.data.local.ShopSettings
+import ir.shopmanager.data.local.ledgerDateFa
+import ir.shopmanager.data.local.ledgerDeltaFa
+import ir.shopmanager.data.local.ledgerSourceFa
+import ir.shopmanager.data.local.ledgerTypeFa
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -57,7 +63,7 @@ interface AgentTool {
 }
 
 class ShopTools(private val store: WooStore, private val currency: String) {
-    fun all(): List<AgentTool> = listOf(SearchProductsTool(store), StockBySkuTool(store), RecentOrdersTool(store), LedgerTool())
+    fun all(): List<AgentTool> = listOf(SearchProductsTool(store), StockBySkuTool(store), RecentOrdersTool(store))
 
     private class SearchProductsTool(private val store: WooStore) : AgentTool {
         override val name = "products.search"
@@ -122,14 +128,68 @@ class ShopTools(private val store: WooStore, private val currency: String) {
             is Outcome.Err -> ToolResult(r.error.messageFa, true)
         }
     }
+}
 
-    private class LedgerTool : AgentTool {
-        override val name = "audit.recent"
-        override val description = "آخرین رویدادهای ثبت‌شده در گزارش داخلی اپ. فقط خواندن."
+/**
+ * Read-only tools over the local inventory ledger: the history of stock-affecting operations and
+ * the reconciliation verdict per product. Nothing here writes to Room or to the store.
+ */
+class InventoryLedgerTools(private val ledger: InventoryLedger) {
+    fun all(): List<AgentTool> = listOf(RecentLedgerTool(), ReconcileTool())
+
+    private inner class RecentLedgerTool : AgentTool {
+        override val name = "ledger.recent"
+        override val description =
+            "آخرین ردیف‌های دفتر موجودی (تاریخ، SKU، تغییر با علامت، منبع، عامل). فقط خواندن."
         override val risk = RiskLevel.Low
-        override val parameters = buildJsonObject { put("type", "object"); putJsonObject("properties") {} }
-        override suspend fun execute(args: JsonObject): ToolResult =
-            ToolResult("برای مشاهده گزارش کامل، بخش تنظیمات → گزارش رویدادها را باز کن.")
+        override val parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("limit") {
+                    put("type", "number")
+                    put("description", "تعداد ردیف‌ها (پیش‌فرض ۲۰، حداکثر ۱۰۰)")
+                }
+            }
+        }
+
+        override suspend fun execute(args: JsonObject): ToolResult = try {
+            val limit = (args["limit"] as? JsonPrimitive)?.content?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+            ToolResult(formatLedgerEntries(ledger.recent(limit).first()))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult("خواندن دفتر موجودی با خطا متوقف شد: ${e.message ?: "خطای ناشناخته"}", true)
+        }
+    }
+
+    private inner class ReconcileTool : AgentTool {
+        override val name = "inventory.ledger"
+        override val description =
+            "مقایسه دفتر موجودی محلی با موجودی گزارش‌شده ووکامرس برای یک محصول و نمایش مغایرت. فقط خواندن."
+        override val risk = RiskLevel.Low
+        override val parameters = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                putJsonObject("productId") { put("type", "number"); put("description", "شناسه محصول") }
+                putJsonObject("wooStock") { put("type", "number"); put("description", "موجودی فعلی که ووکامرس گزارش می‌کند") }
+            }
+            putJsonArray("required") { add(JsonPrimitive("productId")); add(JsonPrimitive("wooStock")) }
+        }
+
+        override suspend fun execute(args: JsonObject): ToolResult {
+            val productId = (args["productId"] as? JsonPrimitive)?.content?.toLongOrNull()
+                ?: return ToolResult("پارامتر productId لازم است و باید عدد صحیح باشد.", true)
+            val wooStock = (args["wooStock"] as? JsonPrimitive)?.content?.toIntOrNull()
+                ?: return ToolResult("پارامتر wooStock لازم است و باید عدد صحیح باشد.", true)
+            return try {
+                val check = ledger.reconcile(productId, wooStock)
+                ToolResult(check.messageFa.ifBlank { "موجودی دفتر محلی با ووکامرس هم‌خوان است." })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ToolResult("مقایسه موجودی با خطا متوقف شد: ${e.message ?: "خطای ناشناخته"}", true)
+            }
+        }
     }
 }
 
@@ -164,6 +224,24 @@ fun formatAuditEntries(entries: List<AuditEntry>): String {
         val date = JalaliDate.fromInstant(Instant.fromEpochMilliseconds(entry.timestamp))
         val tool = entry.toolName ?: entry.action
         "- $date | $tool | ${entry.resultStatus} | ریسک: ${entry.riskLevel} | تأیید: ${entry.approval} | ${entry.argsSummary}"
+    }
+}
+
+/**
+ * Compact Persian report of inventory-ledger rows, newest first.
+ *
+ * An empty ledger is a normal state, so it gets an explicit message. Only metadata the table
+ * stores is shown (no secrets); the delta carries its sign so a sale (negative) and a return
+ * (positive) cannot be confused.
+ */
+fun formatLedgerEntries(entries: List<InventoryLedgerEntry>): String {
+    if (entries.isEmpty()) return "هنوز ردیفی در دفتر موجودی ثبت نشده است."
+    return entries.joinToString("\n") { entry ->
+        val date = ledgerDateFa(entry.createdAt)
+        val sku = entry.sku.ifBlank { "بدون SKU" }
+        val reason = entry.reason?.takeIf { it.isNotBlank() }?.let { " | دلیل: $it" }.orEmpty()
+        "- $date | $sku | ${ledgerDeltaFa(entry.delta)} | ${ledgerTypeFa(entry.type)} | " +
+            "منبع: ${ledgerSourceFa(entry.source)} | عامل: ${entry.actor}$reason"
     }
 }
 
@@ -275,14 +353,16 @@ fun buildAgentTools(
 ): List<AgentTool> {
     val tools = mutableListOf<AgentTool>()
     container.wooStore(storeUrl)?.let { store ->
-        tools += ShopTools(store, currency).all().filter { it.name != "audit.recent" }
+        tools += ShopTools(store, currency).all()
         tools += OrderTools(store, currency).all()
         tools += CustomerTools(store).all()
-        container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency).all() }
+        container.wooWriter(storeUrl)?.let { writer -> tools += WooWriteTools(writer, currency, container.inventoryLedger).all() }
     }
     // The audit trail lives in the local Room table, not in the store: read it even when no
     // store is configured, and let the tool report an empty table as such.
     tools += GeneralTools(auditReader = { container.database.auditDao().recent(AUDIT_TOOL_LIMIT).first() }).all()
+    // The inventory ledger is local Room history too, so its read-only tools never need the store.
+    tools += InventoryLedgerTools(container.inventoryLedger).all()
     tools += JsonTool()
     tools += HttpFetchTool(logger = container.logger, maxBytes = limits.httpFetchMaxBytes)
     if (profile == AgentProfile.Developer) {

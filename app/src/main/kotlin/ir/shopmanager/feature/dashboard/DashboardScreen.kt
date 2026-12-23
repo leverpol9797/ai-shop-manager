@@ -227,6 +227,13 @@ fun DashboardScreen(
             currency = currency,
             onDismiss = { selectedOrder = null },
             onInvoice = { onInvoice(it); selectedOrder = null },
+            container = container,
+            storeUrl = settings.storeUrl,
+            onStatusChanged = { updated ->
+                // Keep the open sheet and the recent list in sync with the confirmed status.
+                selectedOrder = updated
+                vm.onOrderUpdated(updated)
+            },
         )
     }
 }

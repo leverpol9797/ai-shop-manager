@@ -40,6 +40,7 @@ class SystemLimitsTest {
             SystemLimits.PROVIDER_TEXT_ATTACHMENT_CHARS to 20_000L,
             SystemLimits.KMP_INPUT_TEXT_CHARS to 20_000L,
             SystemLimits.CHAT_ATTACHMENT_TEXT_CHARS to 20_000L,
+            SystemLimits.ATTACHMENT_MAX_IMAGE_MB to 20L,
         )
 
         assertEquals(expected.size, SystemLimits.all.size)
@@ -115,6 +116,32 @@ class SystemLimitsTest {
         SystemLimits.all.forEach { assertEquals(it, SystemLimits.byId(it.id)) }
         assertNull(SystemLimits.byId("no_such_limit"))
         assertNotNull(SystemLimits.byId(SystemLimits.MEMORY_MAX_BYTES.id))
+    }
+
+    @Test
+    fun `image attachment cap defaults to 20 MB and parses megabytes`() {
+        val spec = SystemLimits.ATTACHMENT_MAX_IMAGE_MB
+
+        assertEquals(SystemLimitGroup.Attachments, spec.group)
+        assertEquals(20L, spec.default)
+        assertEquals(1L, spec.min)
+        assertEquals(100L, spec.max)
+        assertEquals(SystemLimitInput.Valid(20), spec.parse("۲۰"))
+        assertEquals(SystemLimitInput.Valid(100), spec.parse("100"))
+        assertTrue(spec.parse("0") is SystemLimitInput.Invalid)
+        assertTrue(spec.parse("101") is SystemLimitInput.Invalid)
+        val persian = Regex("[\u0600-\u06FF]")
+        assertTrue(persian.containsMatchIn(spec.labelFa))
+        assertTrue(persian.containsMatchIn(spec.hintFa))
+    }
+
+    @Test
+    fun `image attachment cap is clamped on write`() {
+        val spec = SystemLimits.ATTACHMENT_MAX_IMAGE_MB
+        val settings = ShopSettings()
+
+        assertEquals(spec.max, settings.withSystemValue(spec, Long.MAX_VALUE).systemValue(spec))
+        assertEquals(spec.min, settings.withSystemValue(spec, -1).systemValue(spec))
     }
 
     @Test

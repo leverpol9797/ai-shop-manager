@@ -1,0 +1,440 @@
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt
+index 26291c8..8fcc4b8 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionDirectory.kt
+@@ -20,7 +20,9 @@ import cc.noharry.agent.store.CreateTreeResult
+ import cc.noharry.agent.store.DeleteTreeResult
+ import cc.noharry.agent.store.DurabilityMode
+ import cc.noharry.agent.store.OperationId
++import cc.noharry.agent.store.ObjectId
+ import cc.noharry.agent.store.PendingEvent
++import cc.noharry.agent.store.PendingObject
+ import cc.noharry.agent.store.SessionSummaryRecord
+ import cc.noharry.agent.store.StoredEvent
+ import cc.noharry.agent.store.StreamId
+@@ -172,7 +174,20 @@ internal class SessionDirectory(
+             add(SessionEventCodec.encode(targetStream, KernelEvent.SessionForked(sourceId, atTurnId), recordedAtEpochMillis = now, redactor = redactor))
+             prefix.forEach { ev -> add(PendingEvent(targetStream, ev.type, ev.payloadJson, ev.turnId, ev.spanId, ev.recordedAtEpochMillis)) }
+         }
+-        val commit = coordinator.commit(newTreeId, TreeCommitRequest(OperationId("fork:${newId.value}:$now"), durability = DurabilityMode.BARRIER_SYNC, events = copied))
++        // Input images of the copied turns are blobs of the source stream; the fork gets its own
++        // copies so its history still resolves them (TurnStarted names them by content address).
++        val sourceStream = StreamId.forSession(sourceId)
++        val forkedObjects = prefix.asSequence()
++            .map(SessionEventCodec::decode)
++            .filterIsInstance<KernelEvent.TurnStarted>()
++            .flatMap { it.images.asSequence() }
++            .distinctBy { it.sha256 }
++            .mapNotNull { ref ->
++                val bytes = store.readObject(source.treeId, sourceStream, ObjectId(ref.sha256)) ?: return@mapNotNull null
++                PendingObject.Inline(ObjectId(ref.sha256), targetStream, ref.mediaType, bytes)
++            }
++            .toList()
++        val commit = coordinator.commit(newTreeId, TreeCommitRequest(OperationId("fork:${newId.value}:$now"), durability = DurabilityMode.BARRIER_SYNC, events = copied, objects = forkedObjects))
+         requireCommitted(commit, "forkSession(${newId.value})")
+         return toSummary(resolveSummaryRecord(newId), forkGenesis)
+     }
+@@ -279,8 +294,14 @@ internal class SessionDirectory(
+ 
+     suspend fun project(id: SessionId): ProjectedSession {
+         val record = resolveSummaryRecord(id)
+-        val events = store.loadEvents(record.treeId, StreamId.forSession(id))
+-        return SessionProjector.project(record, events, redactor)
++        val stream = StreamId.forSession(id)
++        val events = store.loadEvents(record.treeId, stream)
++        // Input images are blobs of the session stream named by the turn's start event; the
++        // projector cannot read the store, so the bytes are resolved here, one read per image.
++        val cache = hashMapOf<String, ByteArray?>()
++        return SessionProjector.project(record, events, redactor) { ref ->
++            cache.getOrPut(ref.sha256) { store.readObject(record.treeId, stream, ObjectId(ref.sha256)) }
++        }
+     }
+ 
+     suspend fun snapshot(id: SessionId): SessionSnapshot = project(id).toSnapshot()
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionEventCodec.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionEventCodec.kt
+index 9c9d962..9000ed0 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionEventCodec.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionEventCodec.kt
+@@ -12,6 +12,7 @@ import cc.noharry.agent.session.SessionApprovalScope
+ import cc.noharry.agent.session.SessionId
+ import cc.noharry.agent.session.TurnId
+ import cc.noharry.agent.spi.ToolSource
++import cc.noharry.agent.spi.SessionAttachmentRef
+ import cc.noharry.agent.spi.model.ModelRef
+ import cc.noharry.agent.spi.reliability.RuntimeCompletionOutcome
+ import cc.noharry.agent.store.DeliveryId
+@@ -69,7 +70,14 @@ internal sealed interface KernelEvent {
+         val model: ModelRef? = null,
+     ) : KernelEvent
+     data class SessionForked(val sourceSessionId: SessionId, val atTurnId: TurnId? = null) : KernelEvent
+-    data class TurnStarted(val turnId: TurnId, val spanId: String, val inputText: String, val shown: String? = null) : KernelEvent
++    data class TurnStarted(
++        val turnId: TurnId,
++        val spanId: String,
++        val inputText: String,
++        val shown: String? = null,
++        /** Image parts of the input, as blobs of this session's store (see [SessionAttachmentRef]). */
++        val images: List<SessionAttachmentRef> = emptyList(),
++    ) : KernelEvent
+     data class SteerReceived(val turnId: TurnId, val requestId: String, val text: String, val answering: String? = null, val shown: String? = null) : KernelEvent
+     data class ModelRequestRecorded(
+         val turnId: TurnId,
+@@ -173,6 +181,7 @@ internal object SessionEventCodec {
+         }.toString()
+         is KernelEvent.TurnStarted -> EventTypes.TURN_STARTED to buildJsonObject {
+             put("turnId", e.turnId.value); put("spanId", e.spanId); put("inputText", e.inputText); e.shown?.let { put("shown", it) }
++            if (e.images.isNotEmpty()) put("images", encodeAttachmentRefs(e.images))
+         }.toString()
+         is KernelEvent.SteerReceived -> EventTypes.STEER_RECEIVED to buildJsonObject {
+             put("turnId", e.turnId.value); put("requestId", e.requestId); put("text", e.text)
+@@ -288,7 +297,10 @@ internal object SessionEventCodec {
+             model = o["model"]?.let { runCatching { decodeModelRef(it.jsonObject) }.getOrNull() },
+         )
+         EventTypes.SESSION_FORKED -> KernelEvent.SessionForked(SessionId(o.reqStr("sourceSessionId")), o.str("atTurnId")?.let(::TurnId))
+-        EventTypes.TURN_STARTED -> KernelEvent.TurnStarted(TurnId(o.reqStr("turnId")), o.reqStr("spanId"), o.reqStr("inputText"), o.str("shown"))
++        EventTypes.TURN_STARTED -> KernelEvent.TurnStarted(
++            TurnId(o.reqStr("turnId")), o.reqStr("spanId"), o.reqStr("inputText"), o.str("shown"),
++            o["images"]?.jsonArray?.map { decodeAttachmentRef(it.jsonObject) }.orEmpty(),
++        )
+         EventTypes.STEER_RECEIVED -> KernelEvent.SteerReceived(TurnId(o.reqStr("turnId")), o.reqStr("requestId"), o.reqStr("text"), o.str("answering"), o.str("shown"))
+         EventTypes.MODEL_REQUEST -> KernelEvent.ModelRequestRecorded(
+             TurnId(o.reqStr("turnId")), o.int("round") ?: 0, o.str("modelId"), o.str("providerId"),
+@@ -336,6 +348,21 @@ internal object SessionEventCodec {
+         put("providerId", m.providerId); put("modelId", m.modelId); m.variant?.let { put("variant", it) }
+     }
+ 
++    /** The ref of an image blob: its content address, media type, size and logical name. */
++    private fun encodeAttachmentRefs(refs: List<SessionAttachmentRef>) = JsonArray(refs.map { ref ->
++        buildJsonObject {
++            put("sha256", ref.sha256); put("mediaType", ref.mediaType)
++            put("byteSize", ref.byteSize); put("logicalName", ref.logicalName)
++        }
++    })
++
++    private fun decodeAttachmentRef(o: JsonObject) = SessionAttachmentRef(
++        sha256 = o.reqStr("sha256"),
++        mediaType = o.str("mediaType").orEmpty(),
++        byteSize = o.long("byteSize") ?: 0L,
++        logicalName = o.str("logicalName").orEmpty(),
++    )
++
+     private fun decodeModelRef(o: JsonObject): ModelRef? {
+         val providerId = o.str("providerId")?.takeIf(String::isNotBlank) ?: return null
+         val modelId = o.str("modelId")?.takeIf(String::isNotBlank) ?: return null
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionProjector.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionProjector.kt
+index 93c187b..b92405f 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionProjector.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/session/SessionProjector.kt
+@@ -14,6 +14,7 @@ import cc.noharry.agent.session.SessionSnapshot
+ import cc.noharry.agent.session.SessionStatus
+ import cc.noharry.agent.session.SessionSummary
+ import cc.noharry.agent.session.TurnId
++import cc.noharry.agent.spi.model.ModelImage
+ import cc.noharry.agent.spi.model.ModelMessage
+ import cc.noharry.agent.spi.model.ModelRef
+ import cc.noharry.agent.spi.reliability.RuntimeCompletionOutcome
+@@ -95,8 +96,9 @@ internal object SessionProjector {
+         record: SessionSummaryRecord,
+         events: List<StoredEvent>,
+         redactor: RecordRedactor,
++        imageResolver: ((cc.noharry.agent.spi.SessionAttachmentRef) -> ByteArray?)? = null,
+     ): ProjectedSession {
+-        val acc = Acc()
++        val acc = Acc(imageResolver)
+         for (stored in events) {
+             acc.headSeq = maxOf(acc.headSeq, stored.seq)
+             foldEvent(acc, stored, SessionEventCodec.decode(stored), redactor)
+@@ -140,7 +142,9 @@ internal object SessionProjector {
+         )
+     }
+ 
+-    private class Acc {
++    private class Acc(
++        val imageResolver: ((cc.noharry.agent.spi.SessionAttachmentRef) -> ByteArray?)? = null,
++    ) {
+         var headSeq: Long = 0L
+         var activeTurnId: TurnId? = null
+         var openSpanId: String? = null
+@@ -214,8 +218,16 @@ internal object SessionProjector {
+             is KernelEvent.TurnStarted -> {
+                 acc.activeTurnId = e.turnId; acc.openSpanId = e.spanId
+                 val shown = e.shown?.let(redactor::redactHostView)
+-                acc.items += SessionItem.UserMessage(id, e.turnId, listOf(InputPart.Text(redactor.redactHostView(e.inputText))), shown = shown)
+-                acc.history += ModelMessage(role = "user", content = redactor.redactModelPayload(e.inputText))
++                val images = e.images.mapNotNull { ref ->
++                    val bytes = acc.imageResolver?.invoke(ref)?.takeIf(ByteArray::isNotEmpty) ?: return@mapNotNull null
++                    runCatching { ModelImage(bytes = bytes, mediaType = ref.mediaType, sourcePath = ref.logicalName) }.getOrNull()
++                }
++                val parts = buildList<InputPart> {
++                    add(InputPart.Text(redactor.redactHostView(e.inputText)))
++                    images.forEach { add(InputPart.Image(it.bytes, it.mediaType)) }
++                }
++                acc.items += SessionItem.UserMessage(id, e.turnId, parts, shown = shown)
++                acc.history += ModelMessage(role = "user", content = redactor.redactModelPayload(e.inputText), images = images)
+             }
+             is KernelEvent.SteerReceived -> {
+                 val shown = e.shown?.let(redactor::redactHostView)
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnAdmission.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnAdmission.kt
+index cd3d9fe..7ae622f 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnAdmission.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnAdmission.kt
+@@ -1,4 +1,7 @@
+-@file:OptIn(cc.noharry.agent.spi.ExperimentalAgentRuntimeApi::class)
++@file:OptIn(
++    cc.noharry.agent.spi.ExperimentalAgentRuntimeApi::class,
++    cc.noharry.agent.spi.InternalAgentRuntimeApi::class,
++)
+ 
+ package cc.noharry.agent.runtime.turn
+ 
+@@ -15,6 +18,8 @@ import cc.noharry.agent.session.TurnExecutionBinding
+ import cc.noharry.agent.session.TurnId
+ import cc.noharry.agent.session.TurnResult
+ import cc.noharry.agent.spi.reliability.RuntimeCompletionSummary
++import cc.noharry.agent.spi.SessionAttachmentRef
++import cc.noharry.agent.spi.model.sha256Hex
+ import cc.noharry.agent.store.StreamId
+ import cc.noharry.agent.store.TreeId
+ import cc.noharry.agent.runtime.session.ProjectedSession
+@@ -47,6 +52,21 @@ internal object TurnAdmission {
+     fun extractInputText(input: TurnInput): String =
+         input.parts.filterIsInstance<InputPart.Text>().joinToString("\n") { it.text }
+ 
++    /**
++     * Image parts of [input], in input order, as refs to blobs of the session's store: the bytes
++     * are published by the turn's start commit and read back by the projector. The digest of each
++     * part is its content address, so it is also what the admission digest mixes.
++     */
++    fun extractInputImages(input: TurnInput): List<SessionAttachmentRef> =
++        input.parts.filterIsInstance<InputPart.Image>().map { img ->
++            SessionAttachmentRef(
++                sha256 = sha256Hex(img.bytes),
++                mediaType = img.mimeType,
++                byteSize = img.bytes.size.toLong(),
++                logicalName = "input-image",
++            )
++        }
++
+     fun idempotencyKeyOf(options: TurnOptions, binding: TurnExecutionBinding?): String? =
+         binding?.requestId?.takeIf(String::isNotBlank) ?: options.turnId?.takeIf(String::isNotBlank)
+ 
+@@ -56,6 +76,7 @@ internal object TurnAdmission {
+         turnId: TurnId,
+         inputText: String,
+         shown: String?,
++        images: List<SessionAttachmentRef> = emptyList(),
+     ): String {
+         var h1 = 0xcbf29ce484222325uL
+         var h2 = 0x84222325cbf29ce4uL
+@@ -70,6 +91,7 @@ internal object TurnAdmission {
+         mix(turnId.value)
+         mix(inputText)
+         mix(shown ?: "")
++        images.forEach { mix(it.sha256); mix(it.mediaType) }
+         return "ts:${h1.toString(16).padStart(16, '0')}${h2.toString(16).padStart(16, '0')}"
+     }
+ 
+@@ -82,6 +104,7 @@ internal object TurnAdmission {
+         binding: TurnExecutionBinding?,
+         inputText: String,
+         shown: String?,
++        images: List<SessionAttachmentRef> = emptyList(),
+         inMemoryTurnIds: Set<TurnId>,
+         subagents: SubagentCoordinator?,
+     ): PersistedAdmissionPlan {
+@@ -94,7 +117,7 @@ internal object TurnAdmission {
+         val redactedInput = coordinator.redactor.redactModelPayload(inputText)
+         val redactedShown = shown?.let(coordinator.redactor::redactModelPayload)
+         checkExistingIdempotentTurn(
+-            coordinator, pin, treeId, sessionId, turnId, redactedInput, redactedShown,
++            coordinator, pin, treeId, sessionId, turnId, redactedInput, redactedShown, images,
+             priorTurnStarts, decoded, inMemoryTurnIds, subagents,
+         )?.let { return it }
+         val attempts = decoded.count {
+@@ -103,7 +126,7 @@ internal object TurnAdmission {
+         } + 1
+         return PersistedAdmissionPlan.Admit(
+             turnId, "span-${turnId.value}-a$attempts", idempotencyKey,
+-            stableTurnStartDigest(sessionId, turnId, redactedInput, redactedShown), headSeq,
++            stableTurnStartDigest(sessionId, turnId, redactedInput, redactedShown, images), headSeq,
+         )
+     }
+ 
+@@ -115,13 +138,14 @@ internal object TurnAdmission {
+         turnId: TurnId,
+         redactedInput: String,
+         redactedShown: String?,
++        images: List<SessionAttachmentRef>,
+         priorTurnStarts: List<KernelEvent.TurnStarted>,
+         decoded: List<KernelEvent>,
+         inMemoryTurnIds: Set<TurnId>,
+         subagents: SubagentCoordinator?,
+     ): PersistedAdmissionPlan.AlreadyCompleted? {
+         val matchingStart = priorTurnStarts.firstOrNull { it.turnId == turnId } ?: return null
+-        if (matchingStart.inputText != redactedInput || matchingStart.shown != redactedShown) {
++        if (matchingStart.inputText != redactedInput || matchingStart.shown != redactedShown || matchingStart.images != images) {
+             throw IllegalStateException("Idempotency conflict: turn '${turnId.value}' already committed with different input.")
+         }
+         val finished = decoded.filterIsInstance<KernelEvent.TurnFinished>().lastOrNull { it.turnId == turnId }
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnEngine.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnEngine.kt
+index 7f1ee52..8477389 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnEngine.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnEngine.kt
+@@ -1,8 +1,12 @@
+-@file:OptIn(cc.noharry.agent.spi.ExperimentalAgentRuntimeApi::class)
++@file:OptIn(
++    cc.noharry.agent.spi.ExperimentalAgentRuntimeApi::class,
++    cc.noharry.agent.spi.InternalAgentRuntimeApi::class,
++)
+ 
+ package cc.noharry.agent.runtime.turn
+ 
+ import cc.noharry.agent.ApprovalPolicy
++import cc.noharry.agent.InputPart
+ import cc.noharry.agent.ItemStatus
+ import cc.noharry.agent.SteerResult
+ import cc.noharry.agent.TurnError
+@@ -43,12 +47,15 @@ import cc.noharry.agent.spi.ProviderConcurrencyDeclaration
+ import cc.noharry.agent.spi.RuntimeCommitStatus
+ import cc.noharry.agent.spi.ToolExecutionTrustLevel
+ import cc.noharry.agent.spi.model.ModelClient
++import cc.noharry.agent.spi.model.sha256Hex
+ import cc.noharry.agent.spi.reliability.RuntimeCompletionOutcome
+ import cc.noharry.agent.spi.reliability.RuntimeErrorCode
+ import cc.noharry.agent.store.CommitResult
+ import cc.noharry.agent.store.DurabilityMode
+ import cc.noharry.agent.store.OperationId
++import cc.noharry.agent.store.ObjectId
+ import cc.noharry.agent.store.PendingEvent
++import cc.noharry.agent.store.PendingObject
+ import cc.noharry.agent.store.StreamId
+ import cc.noharry.agent.store.SummaryPatch
+ import cc.noharry.agent.store.TreeId
+@@ -145,8 +152,9 @@ internal class TurnEngine(
+         binding: TurnExecutionBinding?,
+     ): TurnHandle {
+         val inputText = TurnAdmission.extractInputText(input)
++        val images = TurnAdmission.extractInputImages(input)
+         val inMemoryTurnIds = turnsMutex.withLock { queues[sessionId]?.activeTurnIds().orEmpty() }
+-        val plan = TurnAdmission.inspectPersisted(coordinator, pin, treeId, sessionId, options, binding, inputText, input.shown, inMemoryTurnIds, subagents)
++        val plan = TurnAdmission.inspectPersisted(coordinator, pin, treeId, sessionId, options, binding, inputText, input.shown, images, inMemoryTurnIds, subagents)
+         if (plan is PersistedAdmissionPlan.AlreadyCompleted) {
+             val projected = directory.project(sessionId)
+             withContext(NonCancellable) { pin.release() }
+@@ -302,7 +310,7 @@ internal class TurnEngine(
+         } catch (err: ToolInitTimeoutException) {
+             return TurnQueueHelpers.failBeforeStart(state, queued, RuntimeErrorCode.MODEL_LOOP_TIMEOUT.wireCode, err.message ?: "Turn deadline expired.", ::commitWithOpId, directory, coordinator, ::emitBoth)
+         }
+-        val startDecision = commitStartDecision(state, TurnAdmission.extractInputText(queued.input), queued.input.shown, queued.plan, exec)
++        val startDecision = commitStartDecision(state, queued.input, queued.plan, exec)
+         emitBoth(queued.sessionId, queued.active.handle, TurnEvent.TurnStarted(queued.sessionId, queued.active.turnId))
+         state = startDecision.nextState
+         val steerCommitter = TurnQueueHelpers.launchSteerCommitter(scope, state, exec, ::commitWithOpId)
+@@ -361,15 +369,50 @@ internal class TurnEngine(
+         return ToolDispatcher(providers ?: defaultToolDispatcher.configuredProviders(), modelLimiter, coordinator.nowMillis, trusts, defaultTrust, requiredIds)
+     }
+ 
+-    private suspend fun commitStartDecision(state: TurnState, inputText: String, shown: String?, plan: PersistedAdmissionPlan.Admit, exec: TurnExecCtx): TurnDecision {
+-        val decision = TurnStateMachine.decide(state, TurnCommand.Start(inputText, shown))
++    private suspend fun commitStartDecision(state: TurnState, input: TurnInput, plan: PersistedAdmissionPlan.Admit, exec: TurnExecCtx): TurnDecision {
++        val decision = TurnStateMachine.decide(
++            state,
++            TurnCommand.Start(
++                TurnAdmission.extractInputText(input),
++                input.shown,
++                TurnAdmission.extractInputImages(input),
++            ),
++        )
+         if (decision.eventsToCommit.isNotEmpty()) {
+             val opId = if (plan.idempotencyKey != null) OperationId("turn-start:${state.sessionId.value}:${plan.idempotencyKey}") else OperationId("turn:${state.turnId.value}:${state.spanId}:${exec.nextOpSeq()}")
+-            commitWithOpId(state, decision.eventsToCommit, decision.durability, exec, opId, if (plan.idempotencyKey != null) plan.inputDigest else null)
++            val now = coordinator.nowMillis()
++            val stream = StreamId.forSession(state.sessionId)
++            val pending = decision.eventsToCommit.map { ev -> SessionEventCodec.encode(stream, ev, state.turnId, state.spanId, now, coordinator.redactor) }
++            commitPendingWithOpId(
++                state, stream, pending, decision.durability, exec, opId,
++                if (plan.idempotencyKey != null) plan.inputDigest else null, now,
++                inputImageObjects(state, input),
++            )
+         }
+         return decision
+     }
+ 
++    /**
++     * Image parts of [input] published as blobs of the session stream, in the start commit that
++     * names them. The store refuses an object it already holds, so a blob published by an earlier
++     * turn (the same image sent again) is left out and only referenced; duplicates within one
++     * input collapse to one object.
++     */
++    private suspend fun inputImageObjects(state: TurnState, input: TurnInput): List<PendingObject> {
++        val stream = StreamId.forSession(state.sessionId)
++        return input.parts.filterIsInstance<InputPart.Image>()
++            .distinctBy { sha256Hex(it.bytes) }
++            .filter { coordinator.store.readObject(state.treeId, stream, ObjectId(sha256Hex(it.bytes))) == null }
++            .map { img ->
++                PendingObject.Inline(
++                    objectId = ObjectId(sha256Hex(img.bytes)),
++                    streamId = stream,
++                    mediaType = img.mimeType,
++                    bytes = img.bytes,
++                )
++            }
++    }
++
+     private suspend fun acquirePinOrThrow(treeId: TreeId): TreePin = when (val res = coordinator.acquirePin(treeId)) {
+         is TreePinResult.Acquired -> res.pin
+         is TreePinResult.Busy -> throw IllegalStateException("Tree '${treeId.value}' is busy (${res.holderHint}).")
+@@ -470,8 +513,9 @@ internal class TurnEngine(
+         opId: OperationId,
+         inputDigest: String?,
+         now: Long,
++        objects: List<PendingObject> = emptyList(),
+     ): Pair<Boolean, Long> {
+-        val req = TreeCommitRequest(opId, inputDigest, durability, pending, summaryPatch = SummaryPatch(sessionId = state.sessionId, updatedAtEpochMillis = now), epoch = exec.pin.epoch)
++        val req = TreeCommitRequest(opId, inputDigest, durability, pending, objects = objects, summaryPatch = SummaryPatch(sessionId = state.sessionId, updatedAtEpochMillis = now), epoch = exec.pin.epoch)
+         return when (val res = coordinator.commit(state.treeId, req)) {
+             is CommitResult.Committed -> true to (res.assignedSeqs[stream] ?: 0L)
+             is CommitResult.Duplicate -> false to (res.receipt.assignedSeqs[stream] ?: 0L)
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnQueueCoordinator.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnQueueCoordinator.kt
+index 6575b7d..0ccb887 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnQueueCoordinator.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnQueueCoordinator.kt
+@@ -236,7 +236,7 @@ internal object TurnQueueHelpers {
+         val redactedMsg = coordinator.redactor.redactHostView(message)
+         val err = TurnError(code, redactedMsg, recoverable = false)
+         val inputText = TurnAdmission.extractInputText(queued.input)
+-        val started = KernelEvent.TurnStarted(state.turnId, state.spanId, inputText, queued.input.shown)
++        val started = KernelEvent.TurnStarted(state.turnId, state.spanId, inputText, queued.input.shown, TurnAdmission.extractInputImages(queued.input))
+         val finished = KernelEvent.TurnFinished(
+             turnId = state.turnId, spanId = state.spanId, status = TurnStatus.FAILED, finalResponse = "",
+             errorCode = code, errorMessage = redactedMsg, recoverable = false,
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnState.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnState.kt
+index 27fdb81..54832f2 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnState.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnState.kt
+@@ -94,7 +94,11 @@ internal data class TurnState(
+ 
+ /** Input events processed deterministically by [TurnStateMachine.decide]. */
+ internal sealed interface TurnCommand {
+-    data class Start(val inputText: String, val shown: String? = null) : TurnCommand
++    data class Start(
++        val inputText: String,
++        val shown: String? = null,
++        val images: List<cc.noharry.agent.spi.SessionAttachmentRef> = emptyList(),
++    ) : TurnCommand
+     data class ModelProduced(
+         val text: String,
+         val reasoning: String? = null,
+diff --git a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnStateMachine.kt b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnStateMachine.kt
+index f09d440..24df27a 100644
+--- a/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnStateMachine.kt
++++ b/agent-runtime/src/commonMain/kotlin/cc/noharry/agent/runtime/turn/TurnStateMachine.kt
+@@ -50,7 +50,7 @@ internal object TurnStateMachine {
+ 
+     private fun onStart(state: TurnState, cmd: TurnCommand.Start): TurnDecision {
+         if (state.phase != TurnPhase.READY) return TurnDecision(state)
+-        val started = KernelEvent.TurnStarted(state.turnId, state.spanId, cmd.inputText, cmd.shown)
++        val started = KernelEvent.TurnStarted(state.turnId, state.spanId, cmd.inputText, cmd.shown, cmd.images)
+         return TurnDecision(state.copy(phase = TurnPhase.RUNNING, round = 1), DurabilityMode.BARRIER_SYNC, listOf(started), listOf(TurnEffect.RunModelRound(1)))
+     }
+ 

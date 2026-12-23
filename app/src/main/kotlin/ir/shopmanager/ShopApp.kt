@@ -3,6 +3,7 @@ package ir.shopmanager
 import android.content.Context
 import androidx.room.Room
 import ir.shopmanager.core.common.AppLogger
+import ir.shopmanager.data.local.InventoryLedger
 import ir.shopmanager.data.local.McpServerRepository
 import ir.shopmanager.data.local.ProviderProfileRepository
 import ir.shopmanager.data.local.AttachmentStore
@@ -53,11 +54,15 @@ class AppContainer(private val context: Context) {
             ShopDatabase.MIGRATION_2_3,
             ShopDatabase.MIGRATION_3_4,
             ShopDatabase.MIGRATION_4_5,
+            ShopDatabase.MIGRATION_5_6,
         )
         .fallbackToDestructiveMigration()
         .build()
 
     val logger = AppLogger(database.logDao(), appScope)
+
+    /** Local inventory history; rows are written only after a Woo write succeeded. */
+    val inventoryLedger: InventoryLedger by lazy { InventoryLedger(database.inventoryLedgerDao()) }
 
     /** MCP server registry (Room rows) with header secrets in the Keystore. */
     val mcpServerRepository: McpServerRepository by lazy {

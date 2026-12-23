@@ -52,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.flowOf
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.AppContainer
 import ir.shopmanager.agent.ApprovalDecision
@@ -68,6 +69,13 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val selectedModel by vm.selectedModel.collectAsStateWithLifecycle()
     val pendingAttachments by vm.pendingAttachments.collectAsStateWithLifecycle()
+    // The model dropdown only offers the active profile's selected models; an empty selection
+    // means "all models", so the full list is shown unchanged.
+    val profiles by container.providerProfileRepository.profiles.collectAsStateWithLifecycle(emptyList())
+    val activeProfileId = profiles.firstOrNull { it.isActive }?.id
+    val selectedModels by (activeProfileId?.let { container.settingsRepository.selectedModels(it) }
+        ?: flowOf(emptyList())).collectAsStateWithLifecycle(emptyList())
+    val shownModels = if (selectedModels.isEmpty()) ui.availableModels else ui.availableModels.filter { it in selectedModels }
     // "عکس" opens the gallery/document provider filtered to images; "فایل" accepts any file.
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) vm.addAttachment(uri)
@@ -88,7 +96,9 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
             last.index >= info.totalItemsCount - 2
         }
     }
-    val thinking = ui.running && ui.streaming.isEmpty()
+    // Only the conversation that owns the turn shows progress: a run elsewhere must not paint
+    // a spinner into this transcript (it is indicated in the composer instead).
+    val thinking = ui.running && ui.runningSessionTitle == null && ui.streaming.isEmpty()
     val totalItems = ui.items.size + (if (ui.streaming.isNotEmpty()) 1 else 0) + (if (thinking) 1 else 0)
     LaunchedEffect(totalItems, ui.streaming.length) {
         if (nearBottom && totalItems > 0) listState.scrollToItem(totalItems - 1)
@@ -125,6 +135,16 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                             Text(
                                 "سلام! می‌توانم زمان را بگویم، محاسبه کنم، و بعد از اتصال فروشگاه محصول را جستجو یا موجودی SKU را استعلام کنم. تغییر موجودی فقط با تأیید تو انجام می‌شود.",
                                 style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    // A run of another conversation: compact indicator instead of its transcript.
+                    if (ui.items.isEmpty() && ui.runningSessionTitle != null) {
+                        item {
+                            Text(
+                                RunningTurnIndicator.transcriptChipFa(ui.runningSessionTitle).orEmpty(),
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -186,14 +206,14 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                                     onClick = { vm.fetchModels() },
                                     leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
                                 )
-                                if (ui.availableModels.isEmpty()) {
+                                if (shownModels.isEmpty()) {
                                     DropdownMenuItem(
                                         text = { Text(ui.modelsError ?: "در تنظیمات «دریافت مدل‌ها» را بزن", maxLines = 2) },
                                         onClick = { modelMenuOpen = false },
                                         enabled = false,
                                     )
                                 }
-                                ui.availableModels.forEach { model ->
+                                shownModels.forEach { model ->
                                     DropdownMenuItem(
                                         text = { Text(model) },
                                         onClick = { vm.selectModel(model); modelMenuOpen = false },
@@ -219,6 +239,7 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
                     running = ui.running,
                     onSend = { vm.send(input); input = "" },
                     onStop = vm::cancel,
+                    runningInTitle = ui.runningSessionTitle,
                 )
             }
         }
@@ -241,7 +262,13 @@ fun ChatScreen(container: AppContainer, settings: ShopSettings) {
     ui.pendingApproval?.let { approval ->
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("تأیید اجرای ابزار") },
+            // The dialog belongs to the running turn, which may be a conversation the user
+            // switched away from: its title says so instead of implying it is the visible one.
+            title = {
+                Text(
+                    ui.runningSessionTitle?.let { "تأیید اجرای ابزار در «$it»" } ?: "تأیید اجرای ابزار",
+                )
+            },
             text = {
                 Column {
                     Text("ابزار: ${approval.toolName}", fontWeight = FontWeight.Bold)

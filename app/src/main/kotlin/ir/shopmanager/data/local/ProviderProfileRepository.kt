@@ -10,10 +10,13 @@ import kotlinx.coroutines.flow.Flow
 /**
  * Saved model-service profiles (endpoint + model) with exactly one active profile.
  *
- * Row data lives in Room; each profile's API key is a secret kept only in [SecretStore]
- * under `provider_key_<id>`. Activating a profile writes its endpoint/model into
- * [SettingsRepository] and copies its key into the legacy [SecretStore.PROVIDER_API_KEY]
- * slot, so the chat, dashboard and agent code keep working unchanged.
+ * Row data lives in Room; each profile's API keys are secrets kept only in [SecretStore].
+ * The first key stays in the legacy slot `provider_key_<id>` and further keys live under
+ * `provider_api_key_<id>_<index>` (see [SecretStore.keyOf]). [keysOf], [addKey] and [removeKey]
+ * manage that list for round-robin failover; [add]/[update] keep working with a single key.
+ * Activating a profile writes its endpoint/model into [SettingsRepository] and copies its
+ * first key into the legacy [SecretStore.PROVIDER_API_KEY] slot, so the chat, dashboard and
+ * agent code keep working unchanged.
  */
 class ProviderProfileRepository(
     private val dao: ProviderProfileDao,
@@ -61,11 +64,79 @@ class ProviderProfileRepository(
         )
         when {
             apiKey == null -> Unit
-            apiKey.isBlank() -> secretStore.remove(keyOf(profile.id))
-            else -> secretStore.put(keyOf(profile.id), SecretStore.sanitize(apiKey))
+            apiKey.isBlank() -> writeKeys(profile.id, emptyList())
+            // Replaces the first key and keeps the extra keys of the profile.
+            else -> writeKeys(profile.id, listOf(apiKey) + keysOf(profile.id).drop(1))
         }
         if (profile.isActive) syncLegacy(profile.copy(name = name.trim(), baseUrl = baseUrl.trim(), model = model.trim()))
         logger?.i("Providers", "profile updated id=${profile.id}")
+    }
+
+    // ---- multiple API keys per profile (round-robin failover) ----
+
+    /**
+     * All keys of [profileId] in order, ready for [ir.shopmanager.agent.KeyRotator].
+     * The legacy single key (`provider_key_<id>`) comes first when present, then the numbered
+     * slots in index order. Blank entries are skipped and duplicates removed.
+     */
+    suspend fun keysOf(profileId: Long): List<String> {
+        val all = ArrayList<String>()
+        secretStore.get(keyOf(profileId))?.let { all.add(it) }
+        var index = 0
+        while (true) {
+            val key = secretStore.get(SecretStore.keyOf(profileId, index)) ?: break
+            all.add(key)
+            index++
+        }
+        return normalizeKeys(all)
+    }
+
+    /**
+     * Adds [apiKey] to the profile. It is sanitized; a blank or already-stored key is ignored
+     * (Outcome.Ok), so the UI can call this blindly. The first key of a profile keeps using the
+     * legacy slot, so single-key behavior is unchanged.
+     */
+    suspend fun addKey(profileId: Long, apiKey: String): Outcome<Unit> {
+        val clean = SecretStore.sanitize(apiKey)
+        if (clean.isEmpty()) return Outcome.Ok(Unit)
+        val existing = keysOf(profileId)
+        if (clean in existing) return Outcome.Ok(Unit)
+        writeKeys(profileId, existing + clean)
+        logger?.i("Providers", "key added id=$profileId count=${existing.size + 1}")
+        return Outcome.Ok(Unit)
+    }
+
+    /** Removes [apiKey] from the profile; an unknown key is a no-op. */
+    suspend fun removeKey(profileId: Long, apiKey: String): Outcome<Unit> {
+        val clean = SecretStore.sanitize(apiKey)
+        val existing = keysOf(profileId)
+        val remaining = existing - clean
+        if (remaining.size == existing.size) return Outcome.Ok(Unit)
+        writeKeys(profileId, remaining)
+        logger?.i("Providers", "key removed id=$profileId count=${remaining.size}")
+        return Outcome.Ok(Unit)
+    }
+
+    /** Rewrites the legacy slot plus the numbered slots so they exactly match [keys]. */
+    private suspend fun writeKeys(profileId: Long, keys: List<String>) {
+        val clean = normalizeKeys(keys)
+        if (clean.isEmpty()) {
+            secretStore.remove(keyOf(profileId))
+        } else {
+            secretStore.put(keyOf(profileId), clean.first())
+        }
+        // Clear old numbered slots first; a stale higher index would reappear in keysOf.
+        var index = 0
+        while (secretStore.contains(SecretStore.keyOf(profileId, index))) {
+            secretStore.remove(SecretStore.keyOf(profileId, index))
+            index++
+        }
+        clean.drop(1).forEachIndexed { i, key -> secretStore.put(SecretStore.keyOf(profileId, i), key) }
+        // The rest of the app reads the legacy slot, so an active profile's first key must win.
+        if (dao.active()?.id == profileId) {
+            if (clean.isEmpty()) secretStore.remove(SecretStore.PROVIDER_API_KEY)
+            else secretStore.put(SecretStore.PROVIDER_API_KEY, clean.first())
+        }
     }
 
     /**
@@ -77,7 +148,7 @@ class ProviderProfileRepository(
             return Outcome.Err(AppError.Forbidden("پروفایل فعال را نمی‌توان حذف کرد؛ اول یک پروفایل دیگر را فعال کن."))
         }
         dao.delete(profile.id)
-        secretStore.remove(keyOf(profile.id))
+        writeKeys(profile.id, emptyList())
         logger?.i("Providers", "profile deleted id=${profile.id}")
         return Outcome.Ok(Unit)
     }
@@ -94,20 +165,20 @@ class ProviderProfileRepository(
      * the result on the row as lastStatus. A profile without a saved key is reported as an error.
      */
     suspend fun test(profile: ProviderProfileEntity): Outcome<List<String>> {
-        val key = secretStore.get(keyOf(profile.id))
-        val result = if (key.isNullOrBlank()) {
+        val keys = keysOf(profile.id)
+        val result = if (keys.isEmpty()) {
             Outcome.Err(AppError.Unauthorized("کلید API این پروفایل ثبت نشده است."))
         } else {
-            (client ?: OpenAiCompatibleClient(logger)).listModels(profile.baseUrl, key)
+            (client ?: OpenAiCompatibleClient(logger)).listModels(profile.baseUrl, keys)
         }
         dao.updateStatus(profile.id, if (result is Outcome.Ok) STATUS_OK else STATUS_ERROR, System.currentTimeMillis())
         return result
     }
 
-    /** Writes endpoint/model to settings and copies the profile key into the legacy provider slot. */
+    /** Writes endpoint/model to settings and copies the profile's first key into the legacy slot. */
     private suspend fun syncLegacy(profile: ProviderProfileEntity) {
         settingsRepository.setProvider(profile.baseUrl, profile.model)
-        val key = secretStore.get(keyOf(profile.id))
+        val key = keysOf(profile.id).firstOrNull()
         if (!key.isNullOrBlank()) {
             secretStore.put(SecretStore.PROVIDER_API_KEY, key)
         } else {
@@ -119,9 +190,16 @@ class ProviderProfileRepository(
         const val STATUS_OK = "ok"
         const val STATUS_ERROR = "error"
 
-        /** Keystore slot of one profile's API key. */
+        /** Keystore slot of one profile's first API key. */
         fun keyOf(profileId: Long): String = "${KEY_PREFIX}$profileId"
 
         const val KEY_PREFIX = "provider_key_"
+
+        /**
+         * Cleans a key list: sanitizes each entry, drops blanks and duplicate keys while keeping
+         * the first occurrence's order. Pure, so the round-robin list rules are unit-testable.
+         */
+        fun normalizeKeys(keys: List<String>): List<String> =
+            keys.map { SecretStore.sanitize(it) }.filter { it.isNotEmpty() }.distinct()
     }
 }

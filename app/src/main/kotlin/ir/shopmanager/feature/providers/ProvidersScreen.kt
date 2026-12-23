@@ -5,14 +5,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -23,6 +25,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,10 +41,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ir.shopmanager.AppContainer
@@ -52,11 +58,19 @@ import ir.shopmanager.ui.MessageState
 /**
  * Provider profile management: saved endpoints/models with one active profile,
  * add/edit/delete/activate and a model-list test per profile.
- * Keys are only typed here and go to the Keystore; the list never shows them.
+ * Keys are only typed here and go to the Keystore; the list never shows them in full.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProvidersScreen(container: AppContainer) {
+    // The screen is Persian-only: force RTL like the chat and settings screens.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        ProvidersContent(container)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProvidersContent(container: AppContainer) {
     val vm: ProvidersViewModel = viewModel { ProvidersViewModel(container) }
     val ui by vm.ui.collectAsStateWithLifecycle()
 
@@ -74,18 +88,21 @@ fun ProvidersScreen(container: AppContainer) {
                 title = "در حال بارگذاری…",
                 modifier = Modifier.padding(padding),
             )
-        } else if (ui.profiles.isEmpty()) {
-            MessageState(
-                title = "هنوز پروفایلی ثبت نشده",
-                detail = "یک پروفایل، آدرس سرویس مدل (Base URL) و نام مدل را نگه می‌دارد؛ کلید API در Keystore ذخیره می‌شود. با دکمه «افزودن پروفایل» شروع کن.",
-                modifier = Modifier.padding(padding),
-            )
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
+                modifier = Modifier.fillMaxWidth().padding(padding),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                item {
+                    RelayCard(
+                        relayUrl = ui.relayUrl,
+                        draft = ui.relayDraft,
+                        message = ui.relayMessage,
+                        onDraftChange = vm::updateRelayDraft,
+                        onSave = vm::saveRelay,
+                    )
+                }
                 ui.message?.let { message ->
                     item {
                         Text(
@@ -93,6 +110,15 @@ fun ProvidersScreen(container: AppContainer) {
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        )
+                    }
+                }
+                if (ui.profiles.isEmpty()) {
+                    item {
+                        MessageState(
+                            title = "هنوز پروفایلی ثبت نشده",
+                            detail = "یک پروفایل، آدرس سرویس مدل (Base URL) و نام مدل را نگه می‌دارد؛ کلید API در Keystore ذخیره می‌شود. با دکمه «افزودن پروفایل» شروع کن.",
+                            modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
                         )
                     }
                 }
@@ -116,8 +142,33 @@ fun ProvidersScreen(container: AppContainer) {
             profile = ui.dialog,
             keyStored = ui.dialog?.let(vm::hasStoredKey) ?: false,
             error = ui.dialogError,
+            keys = ui.dialogKeys,
+            keyInputOpen = ui.dialogKeyInputOpen,
+            keyBusy = ui.dialogKeyBusy,
+            keyMessage = ui.dialogKeyMessage,
+            keyError = ui.dialogKeyError,
+            models = ui.models,
+            modelsLoading = ui.modelsLoading,
+            modelsError = ui.modelsError,
+            modelsMessage = ui.modelsMessage,
+            modelPickerOpen = ui.modelPickerOpen,
+            modelQuery = ui.modelQuery,
+            modelSelection = ui.modelSelection,
+            modelDraft = ui.modelDraft,
             onDismiss = vm::closeDialog,
             onSave = vm::save,
+            onOpenKeyInput = vm::openKeyInput,
+            onCloseKeyInput = vm::closeKeyInput,
+            onAddKey = vm::addKey,
+            onRemoveKey = vm::removeKey,
+            onFetchModels = { baseUrl, typedKey -> vm.fetchModels(baseUrl, typedKey) },
+            onOpenModelPicker = vm::openModelPicker,
+            onDismissModelPicker = vm::closeModelPicker,
+            onModelQueryChange = vm::updateModelQuery,
+            onModelChecked = vm::setModelChecked,
+            onSelectAllModels = vm::selectAllModels,
+            onClearModels = vm::clearModels,
+            onSaveModels = vm::saveModelSelection,
         )
     }
 
@@ -219,8 +270,33 @@ private fun ProviderDialog(
     profile: ProviderProfileEntity?,
     keyStored: Boolean,
     error: String?,
+    keys: List<MaskedKey>,
+    keyInputOpen: Boolean,
+    keyBusy: Boolean,
+    keyMessage: String?,
+    keyError: Boolean,
+    models: List<String>,
+    modelsLoading: Boolean,
+    modelsError: String?,
+    modelsMessage: String?,
+    modelPickerOpen: Boolean,
+    modelQuery: String,
+    modelSelection: Set<String>,
+    modelDraft: Set<String>,
     onDismiss: () -> Unit,
     onSave: (name: String, baseUrl: String, model: String, apiKey: String) -> Unit,
+    onOpenKeyInput: () -> Unit,
+    onCloseKeyInput: () -> Unit,
+    onAddKey: (String) -> Unit,
+    onRemoveKey: (Int) -> Unit,
+    onFetchModels: (baseUrl: String, typedKey: String) -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onDismissModelPicker: () -> Unit,
+    onModelQueryChange: (String) -> Unit,
+    onModelChecked: (String, Boolean) -> Unit,
+    onSelectAllModels: () -> Unit,
+    onClearModels: () -> Unit,
+    onSaveModels: () -> Unit,
 ) {
     val editing = profile != null
     var name by rememberSaveable(profile?.id) { mutableStateOf(profile?.name.orEmpty()) }
@@ -232,7 +308,11 @@ private fun ProviderDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (editing) "ویرایش پروفایل" else "افزودن پروفایل") },
         text = {
-            Column {
+            Column(
+                Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -269,6 +349,42 @@ private fun ProviderDialog(
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(8.dp))
+                ProviderKeysSection(
+                    keys = keys,
+                    inputOpen = keyInputOpen,
+                    busy = keyBusy,
+                    message = keyMessage,
+                    isError = keyError,
+                    onOpenInput = onOpenKeyInput,
+                    onCloseInput = onCloseKeyInput,
+                    onAddKey = onAddKey,
+                    onRemoveKey = onRemoveKey,
+                )
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(8.dp))
+                ProviderModelPicker(
+                    models = models,
+                    loading = modelsLoading,
+                    error = modelsError,
+                    message = modelsMessage,
+                    pickerOpen = modelPickerOpen,
+                    query = modelQuery,
+                    selection = modelSelection,
+                    draft = modelDraft,
+                    hasSavedProfile = (profile?.id ?: 0) > 0,
+                    onFetch = { onFetchModels(baseUrl, apiKey) },
+                    onOpenPicker = onOpenModelPicker,
+                    onDismissPicker = onDismissModelPicker,
+                    onQueryChange = onModelQueryChange,
+                    onCheckedChange = onModelChecked,
+                    onSelectAll = onSelectAllModels,
+                    onClearAll = onClearModels,
+                    onSave = onSaveModels,
                 )
                 if (error != null) {
                     Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)

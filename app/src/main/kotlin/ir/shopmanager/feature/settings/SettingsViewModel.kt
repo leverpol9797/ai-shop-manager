@@ -31,6 +31,9 @@ data class SettingsUi(
     val agentEnabled: Boolean = true,
     val terminalEnabled: Boolean = false,
     val agentProfile: String = "consumer",
+    // The runtime engine is not selectable: the KMP Agent Runtime is the only engine. The field
+    // stays in sync with the stored setting (owned by SettingsRepository) but never decides
+    // anything here.
     val runtimeEngine: String = "kmp",
     val currency: String = "IRT",
     val calendar: String = "jalali",

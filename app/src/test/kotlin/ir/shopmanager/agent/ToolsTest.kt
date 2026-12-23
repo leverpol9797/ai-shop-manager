@@ -4,9 +4,16 @@ import ir.shopmanager.agent.registry.ToolKind
 import ir.shopmanager.agent.registry.ToolManifest
 import ir.shopmanager.agent.registry.ToolRegistry
 import ir.shopmanager.data.local.AuditEntry
+import ir.shopmanager.data.local.FakeLedgerStore
+import ir.shopmanager.data.local.InventoryEntryType
+import ir.shopmanager.data.local.InventoryLedger
+import ir.shopmanager.data.local.InventoryLedgerEntry
+import ir.shopmanager.data.local.InventorySource
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,6 +106,114 @@ class ToolsTest {
 
         assertFalse(result.isError)
         assertTrue(result.content.contains("لاگ"))
+    }
+
+    // --- inventory ledger tools ---
+
+    private fun ledgerEntry(
+        sku: String = "SKU-1",
+        delta: Int = -2,
+        createdAt: Long = 1_000,
+        stockBefore: Int? = 5,
+        stockAfter: Int? = 3,
+        key: String = "k-$createdAt",
+    ) = InventoryLedgerEntry(
+        productId = 10,
+        sku = sku,
+        delta = delta,
+        type = InventoryEntryType.SALE.code,
+        source = InventorySource.WOO.code,
+        actor = "agent",
+        createdAt = createdAt,
+        idempotencyKey = key,
+        stockBefore = stockBefore,
+        stockAfter = stockAfter,
+    )
+
+    private suspend fun ledgerTools(store: FakeLedgerStore): Map<String, AgentTool> =
+        InventoryLedgerTools(InventoryLedger(store)).all().associateBy { it.name }
+
+    @Test
+    fun `formatLedgerEntries reports an empty ledger explicitly`() {
+        assertEquals("هنوز ردیفی در دفتر موجودی ثبت نشده است.", formatLedgerEntries(emptyList()))
+    }
+
+    @Test
+    fun `formatLedgerEntries renders date sku signed delta source and actor`() {
+        val text = formatLedgerEntries(listOf(ledgerEntry()))
+
+        assertTrue(text.startsWith("- "))
+        assertTrue(text.contains("SKU-1"))
+        assertTrue(text.contains("−۲"))
+        assertTrue(text.contains("فروش"))
+        assertTrue(text.contains("منبع: ووکامرس"))
+        assertTrue(text.contains("عامل: agent"))
+    }
+
+    @Test
+    fun `ledger recent tool reads the rows from the table`() = runTest {
+        val store = FakeLedgerStore()
+        InventoryLedger(store).record(ledgerEntry())
+        val tool = ledgerTools(store).getValue("ledger.recent")
+
+        val result = tool.execute(emptyArgs)
+
+        assertFalse(result.isError)
+        assertTrue(result.content.contains("SKU-1"))
+    }
+
+    @Test
+    fun `ledger recent tool reports an empty table as a clear non-error answer`() = runTest {
+        val result = ledgerTools(FakeLedgerStore()).getValue("ledger.recent").execute(emptyArgs)
+
+        assertFalse(result.isError)
+        assertEquals("هنوز ردیفی در دفتر موجودی ثبت نشده است.", result.content)
+    }
+
+    @Test
+    fun `inventory ledger tool reports agreement without a discrepancy`() = runTest {
+        val store = FakeLedgerStore()
+        InventoryLedger(store).record(ledgerEntry())
+        val tool = ledgerTools(store).getValue("inventory.ledger")
+
+        val result = tool.execute(Json.parseToJsonElement("""{"productId":10,"wooStock":3}""").jsonObject)
+
+        assertFalse(result.isError)
+        assertTrue(result.content.contains("هم‌خوان"))
+    }
+
+    @Test
+    fun `inventory ledger tool shows the Persian discrepancy message`() = runTest {
+        val store = FakeLedgerStore()
+        InventoryLedger(store).record(ledgerEntry())
+        val tool = ledgerTools(store).getValue("inventory.ledger")
+
+        val result = tool.execute(Json.parseToJsonElement("""{"productId":10,"wooStock":1}""").jsonObject)
+
+        assertFalse(result.isError)
+        assertTrue(result.content.contains("مغایرت موجودی"))
+        assertTrue(result.content.contains("ووکامرس"))
+    }
+
+    @Test
+    fun `inventory ledger tool validates its numeric arguments`() = runTest {
+        val tool = ledgerTools(FakeLedgerStore()).getValue("inventory.ledger")
+
+        val missingProduct = tool.execute(Json.parseToJsonElement("""{"wooStock":3}""").jsonObject)
+        val badStock = tool.execute(Json.parseToJsonElement("""{"productId":10,"wooStock":"x"}""").jsonObject)
+
+        assertTrue(missingProduct.isError)
+        assertTrue(missingProduct.content.contains("productId"))
+        assertTrue(badStock.isError)
+        assertTrue(badStock.content.contains("wooStock"))
+    }
+
+    @Test
+    fun `ledger tools are low risk and read-only names`() {
+        val all = InventoryLedgerTools(InventoryLedger(FakeLedgerStore())).all()
+
+        assertEquals(setOf("ledger.recent", "inventory.ledger"), all.map { it.name }.toSet())
+        assertTrue(all.all { it.risk == RiskLevel.Low })
     }
 
     /** Minimal registry tool: counts executions and echoes a fixed result. */

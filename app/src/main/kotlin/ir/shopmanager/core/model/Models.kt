@@ -13,6 +13,10 @@ data class Product(
     val manageStock: Boolean,
     val imageUrl: String?,
     val type: String,
+    /** Short description as the store returned it; used as the expected value before a guarded edit. */
+    val description: String = "",
+    /** WooCommerce status ("draft", "publish", ...); empty when the store did not report it. */
+    val status: String = "",
 ) {
     val isVariation: Boolean get() = parentId != null
     val stockLabelFa: String

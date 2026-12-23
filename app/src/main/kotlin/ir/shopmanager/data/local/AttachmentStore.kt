@@ -44,6 +44,11 @@ object AttachmentPolicy {
     val allowedTextMimes: Set<String> =
         setOf("text/plain", "application/json", "text/markdown", "text/csv", "application/xml")
 
+    /**
+     * Default image cap when no configured limit is supplied. The app now accepts up to
+     * [SystemLimits.ATTACHMENT_MAX_IMAGE_MB] (20 MB by default) and downscales before sending;
+     * this constant stays as the fallback so existing callers and tests keep compiling.
+     */
     const val MAX_IMAGE_BYTES: Long = 10L * 1024 * 1024
     const val MAX_TEXT_BYTES: Long = 1L * 1024 * 1024
 
@@ -60,17 +65,37 @@ object AttachmentPolicy {
         else -> AttachmentRef.Kind.Other
     }
 
+    /**
+     * The configured [SystemLimits.ATTACHMENT_MAX_IMAGE_MB] value (megabytes) as the byte cap used
+     * by [validate] and [AttachmentStore]. A non-positive value falls back to [MAX_IMAGE_BYTES] so
+     * a bad stored value can never reject every image. This is the *acceptance* cap: an image up
+     * to this size is stored, then downscaled to the model limit before it is sent.
+     */
+    fun maxImageBytes(megabytes: Int): Long =
+        if (megabytes <= 0) MAX_IMAGE_BYTES else megabytes.toLong() * 1024 * 1024
+
     /** Persian error for a rejected attachment, or null when [mime] and [size] are acceptable. */
-    fun validate(mime: String, size: Long): String? {
+    fun validate(mime: String, size: Long, maxImageBytes: Long = MAX_IMAGE_BYTES): String? {
         if (size < 0) return "حجم فایل نامعتبر است."
+        if (maxImageBytes <= 0) return "سقف حجم عکس نامعتبر است."
         return when (kindOf(mime)) {
             AttachmentRef.Kind.Image ->
-                if (size > MAX_IMAGE_BYTES) "حجم عکس نباید بیشتر از ۱۰ مگابایت باشد." else null
+                if (size > maxImageBytes) {
+                    "حجم عکس نباید بیشتر از ${formatMegabytes(maxImageBytes)} مگابایت باشد."
+                } else {
+                    null
+                }
             AttachmentRef.Kind.Text ->
                 if (size > MAX_TEXT_BYTES) "حجم فایل متنی نباید بیشتر از ۱ مگابایت باشد." else null
             AttachmentRef.Kind.Other ->
                 "این نوع فایل پشتیبانی نمی‌شود؛ فقط عکس یا فایل متنی مجاز است."
         }
+    }
+
+    /** Whole megabytes for the message, e.g. 20 MB -> «۲۰»; fractional caps are rounded up. */
+    private fun formatMegabytes(bytes: Long): String {
+        val mb = (bytes + 1024 * 1024 - 1) / (1024 * 1024)
+        return mb.toString().map { if (it in '0'..'9') '۰' + (it - '0') else it }.joinToString("")
     }
 
     /**
@@ -138,7 +163,16 @@ object AttachmentPolicy {
  * its final name. No Android types are used: callers hand in an [InputStream] plus the display name
  * and mime type they got from the ContentResolver.
  */
-class AttachmentStore(private val rootDir: File) {
+class AttachmentStore(
+    private val rootDir: File,
+    /**
+     * Largest image accepted by [save] and returned by [readBytes]. Defaults to
+     * [AttachmentPolicy.MAX_IMAGE_BYTES]; the app passes the configured
+     * [SystemLimits.ATTACHMENT_MAX_IMAGE_MB] so a 20 MB photo can be stored and then downscaled
+     * before it is sent to the model.
+     */
+    private val maxImageBytes: Long = AttachmentPolicy.MAX_IMAGE_BYTES,
+) {
     private val json = Json { ignoreUnknownKeys = true }
 
     /**
@@ -166,18 +200,29 @@ class AttachmentStore(private val rootDir: File) {
      * Reads [input] (at most the configured limit + 1 bytes), validates [mimeType] and persists the
      * content atomically. The caller keeps ownership of [input] (this never closes it).
      *
+     * [maxImageBytes] is the acceptance cap for an image; it defaults to the store's configured
+     * cap and is only lowered by a caller that read the setting later than the store was built.
+     *
      * A missing [mimeType] falls back to `application/octet-stream`, which is intentionally
      * rejected: only the mime types allowed by [AttachmentPolicy] can be stored.
      */
-    suspend fun save(input: InputStream, displayName: String?, mimeType: String?): Outcome<AttachmentRef> =
+    suspend fun save(
+        input: InputStream,
+        displayName: String?,
+        mimeType: String?,
+        maxImageBytes: Long = this.maxImageBytes,
+    ): Outcome<AttachmentRef> =
         withContext(Dispatchers.IO) {
+            require(maxImageBytes > 0) { "maxImageBytes must be positive" }
             // Stored canonical: the runtime input mapping and the provider wire format compare
             // exact MIME strings, so `IMAGE/PNG` or `image/jpg` must not survive to disk.
             val mime = AttachmentPolicy.normalize(mimeType?.trim().orEmpty().ifEmpty { DEFAULT_MIME })
             val kind = AttachmentPolicy.kindOf(mime)
-            AttachmentPolicy.validate(mime, 0L)?.let { return@withContext Outcome.Err(AppError.Unknown(it)) }
+            AttachmentPolicy.validate(mime, 0L, maxImageBytes)?.let {
+                return@withContext Outcome.Err(AppError.Unknown(it))
+            }
             val cap = when (kind) {
-                AttachmentRef.Kind.Image -> AttachmentPolicy.MAX_IMAGE_BYTES
+                AttachmentRef.Kind.Image -> maxImageBytes
                 AttachmentRef.Kind.Text -> AttachmentPolicy.MAX_TEXT_BYTES
                 AttachmentRef.Kind.Other -> 0L
             }
@@ -187,10 +232,10 @@ class AttachmentStore(private val rootDir: File) {
                 return@withContext Outcome.Err(AppError.Unknown("خواندن فایل پیوست ممکن نبود."))
             } ?: return@withContext Outcome.Err(
                 AppError.Unknown(
-                    AttachmentPolicy.validate(mime, cap + 1) ?: "حجم فایل بیش از حد مجاز است.",
+                    AttachmentPolicy.validate(mime, cap + 1, maxImageBytes) ?: "حجم فایل بیش از حد مجاز است.",
                 ),
             )
-            AttachmentPolicy.validate(mime, bytes.size.toLong())?.let {
+            AttachmentPolicy.validate(mime, bytes.size.toLong(), maxImageBytes)?.let {
                 return@withContext Outcome.Err(AppError.Unknown(it))
             }
             if (!rootDir.isDirectory && !rootDir.mkdirs()) {
@@ -250,13 +295,16 @@ class AttachmentStore(private val rootDir: File) {
         }.getOrElse { Outcome.Err(AppError.Unknown("خواندن فایل متنی ممکن نبود.")) }
     }
 
-    /** Raw bytes of [ref], or null when the file is gone, outside the root, or over the size cap. */
-    fun readBytes(ref: AttachmentRef): ByteArray? {
+    /**
+     * Raw bytes of [ref], or null when the file is gone, outside the root, or over the size cap.
+     * [maxImageBytes] defaults to the store's configured cap.
+     */
+    fun readBytes(ref: AttachmentRef, maxImageBytes: Long = this.maxImageBytes): ByteArray? {
         val file = resolve(ref.id) ?: return null
         val max = when (AttachmentPolicy.kindOf(ref.mimeType)) {
-            AttachmentRef.Kind.Image -> AttachmentPolicy.MAX_IMAGE_BYTES
+            AttachmentRef.Kind.Image -> maxImageBytes
             AttachmentRef.Kind.Text -> AttachmentPolicy.MAX_TEXT_BYTES
-            AttachmentRef.Kind.Other -> AttachmentPolicy.MAX_IMAGE_BYTES
+            AttachmentRef.Kind.Other -> maxImageBytes
         }
         if (file.length() > max) return null
         return runCatching { file.readBytes() }.getOrNull()
