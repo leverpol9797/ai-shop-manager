@@ -590,9 +590,9 @@ class KmpAgentRuntime(
         // Tool call ids a card was shown for, started or finished: the settled item list of
         // TurnCompleted is checked against this to recover a call the live stream dropped.
         val cardedCalls = mutableSetOf<String>()
-        // Tool call ids whose card was opened by ToolStarted but never closed by
-        // ToolFinished; a dropped completion would leave the card spinning forever.
-        val openCards = mutableSetOf<String>()
+        // Cards opened by ToolStarted but not yet closed by ToolFinished (call id -> tool
+        // name): a dropped completion would leave the card spinning forever.
+        val openCards = mutableMapOf<String, String>()
         handle.events.collect { event ->
             when (event) {
                 is TurnEvent.ItemDelta -> {
@@ -608,7 +608,7 @@ class KmpAgentRuntime(
                         val output = item.output.orEmpty()
                         val callId = item.id.value
                         cardedCalls += callId
-                        openCards -= callId
+                        openCards.remove(callId)
                         if (reportedCalls.add(callId)) {
                             // The runtime streams the call and its result as separate items; the
                             // assistant call is persisted right before the tool result it answers.
@@ -663,6 +663,20 @@ class KmpAgentRuntime(
                 is TurnEvent.TurnStarted, is TurnEvent.OutputInvalidated, is TurnEvent.UsageUpdated -> Unit
             }
         }
+        // Close cards the live stream never finished (a failed turn has no settled item list
+        // to recover from): a spinning card is worse than one that says it has no result.
+        openCards.forEach { (callId, toolName) ->
+            logger?.w("KmpRuntime", "${scope.tagPrefix()}tool card left open at turn end call=$callId tool=$toolName")
+            sink.emit(
+                TurnUpdate.ToolFinished(
+                    name = toolName,
+                    summary = "",
+                    ok = false,
+                    result = TurnCompletionRules.UNFINISHED_TOOL_RESULT,
+                ),
+            )
+        }
+        openCards.clear()
         val text = finalText ?: streamed.toString()
         // Reported even after a failure: the partial reply is already visible in the transcript
         // and must survive a session switch. An empty reply is not persisted.
@@ -689,21 +703,42 @@ class KmpAgentRuntime(
     private suspend fun recoverUncardedToolCalls(
         settledItems: List<SessionItem>,
         cardedCalls: Set<String>,
-        openCards: MutableSet<String>,
+        openCards: MutableMap<String, String>,
         reportedCalls: MutableSet<String>,
         sink: TurnSink,
         scope: TurnScope,
     ): Int {
+        val settledCalls = settledItems.filterIsInstance<SessionItem.ToolCall>()
         var produced = 0
-        for (item in settledItems) {
-            if (item !is SessionItem.ToolCall) continue
+        val finish: suspend (SessionItem.ToolCall) -> Unit = { item ->
+            val output = item.output.orEmpty()
+            sink.emit(
+                TurnUpdate.ToolFinished(
+                    name = item.tool,
+                    summary = output.take(SUMMARY_CHARS),
+                    ok = toolResultSucceeded(success = null, status = item.status, output = output),
+                    result = output,
+                ),
+            )
+        }
+        // First close every card the live stream opened but never finished: the UI pairs
+        // ToolFinished with the oldest open card, so no new card may be opened before these
+        // are settled or the result would land on the wrong card.
+        for (item in settledCalls) {
             val callId = item.id.value
-            val cardWasOpen = openCards.remove(callId)
-            if (callId in cardedCalls && !cardWasOpen) continue
+            if (openCards.remove(callId) != null) {
+                logger?.w("KmpRuntime", "${scope.tagPrefix()}tool card never finished in the live stream call=$callId tool=${item.tool}")
+                finish(item)
+            }
+        }
+        // Then report the calls no card was ever shown for, in turn order.
+        for (item in settledCalls) {
+            val callId = item.id.value
+            if (callId in cardedCalls) continue
             val output = item.output.orEmpty()
             val finished = item.status == ItemStatus.COMPLETED || item.status == ItemStatus.FAILED || item.status == ItemStatus.DECLINED
-            logger?.w("KmpRuntime", "${scope.tagPrefix()}tool call missing from the live stream call=$callId tool=${item.tool} finished=$finished openCard=$cardWasOpen")
-            if (!cardWasOpen) sink.emit(TurnUpdate.ToolStarted(item.tool, summarizeArguments(item.arguments)))
+            logger?.w("KmpRuntime", "${scope.tagPrefix()}tool call missing from the live stream call=$callId tool=${item.tool} finished=$finished")
+            sink.emit(TurnUpdate.ToolStarted(item.tool, summarizeArguments(item.arguments)))
             if (reportedCalls.add(callId)) {
                 sink.emit(
                     TurnUpdate.MessageProduced(
@@ -716,14 +751,7 @@ class KmpAgentRuntime(
                 sink.emit(TurnUpdate.MessageProduced(ChatMessage(Role.Tool, output, toolCallId = callId)))
                 produced += 2
             }
-            sink.emit(
-                TurnUpdate.ToolFinished(
-                    name = item.tool,
-                    summary = output.take(SUMMARY_CHARS),
-                    ok = toolResultSucceeded(success = null, status = item.status, output = output),
-                    result = output,
-                ),
-            )
+            finish(item)
             sink.emit(TurnUpdate.Info(TurnCompletionRules.lostToolCallNotice(item.tool, finished)))
         }
         return produced
@@ -737,13 +765,13 @@ class KmpAgentRuntime(
         sink: TurnSink,
         scope: TurnScope,
         cardedCalls: MutableSet<String>,
-        openCards: MutableSet<String>,
+        openCards: MutableMap<String, String>,
     ) {
         when (item) {
             is SessionItem.ToolCall -> {
                 if (item.status == ItemStatus.IN_PROGRESS) {
                     cardedCalls += item.id.value
-                    openCards += item.id.value
+                    openCards[item.id.value] = item.tool
                     sink.emit(TurnUpdate.ToolStarted(item.tool, summarizeArguments(item.arguments)))
                 }
             }

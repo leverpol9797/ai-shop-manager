@@ -77,4 +77,11 @@ object TurnCompletionRules {
         } else {
             "ابزار «$toolName» پیش از پایان نوبت تمام نشد؛ نتیجه‌ای برای آن ثبت نشده است."
         }
+
+    /**
+     * Result text of a card closed at turn end without a runtime result: the tool started but
+     * the turn ended (failed, interrupted) before its `ItemCompleted` arrived.
+     */
+    const val UNFINISHED_TOOL_RESULT: String =
+        "نتیجهٔ این ابزار ثبت نشد؛ نوبت پیش از پایان اجرای آن تمام شد."
 }
