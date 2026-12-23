@@ -20,6 +20,7 @@ android {
 }
 
 dependencies {
+    api(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.datetime)
 
