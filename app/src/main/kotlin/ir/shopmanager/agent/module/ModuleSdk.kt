@@ -159,6 +159,9 @@ interface ModuleContext {
     /** Publishes [event] on the shared event bus, forcing `moduleId` to this module. */
     fun emit(event: ModuleEvent)
 
+    /** Subscribes to events; with no [moduleId] every module's events arrive. */
+    fun events(moduleId: String? = null): Flow<ModuleEvent>
+
     /** Module-scoped settings; persisted by the host when it supports it. */
     fun settings(): ModuleSettings
 

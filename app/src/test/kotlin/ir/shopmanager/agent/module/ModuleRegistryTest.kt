@@ -8,7 +8,11 @@ import ir.shopmanager.agent.registry.ToolManifest
 import ir.shopmanager.agent.registry.ToolRegistry
 import ir.shopmanager.agent.plugin.samples.ShopReportPlugin
 import ir.shopmanager.core.common.Outcome
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -392,6 +396,26 @@ class ModuleRegistryTest {
         val first = bus.subscribe(null).first()
 
         assertEquals("e2", first.id)
+    }
+
+    @Test
+    fun `event bus delivers events published after subscription`() = runTest {
+        val bus = InMemoryEventBus(replaySize = 2)
+        bus.publish(event("old", "mod.a"))
+
+        val received = async {
+            val collected = mutableListOf<ModuleEvent>()
+            launch {
+                bus.subscribe(null).take(2).toList(collected)
+            }
+            // Let the subscriber start and consume the replayed event first.
+            testScheduler.runCurrent()
+            bus.publish(event("new", "mod.a"))
+            collected
+        }
+        val events = received.await()
+
+        assertEquals(listOf("old", "new"), events.map { it.id })
     }
 
     @Test

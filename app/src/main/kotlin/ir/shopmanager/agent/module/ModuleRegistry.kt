@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
@@ -38,23 +39,30 @@ data class ModuleRecord(
 /**
  * In-memory [EventBus] that replays the last [replaySize] events to new subscribers.
  *
- * Replayed events are delivered from the shared flow's replay cache, so a subscriber gets
- * recent history and then all future events without a race window between the two.
+ * Each subscriber first receives the kept history (oldest first) and then live events, so
+ * there is no gap between replay and live delivery. [publish] is non-suspending: the event
+ * is appended to the bounded history and offered to the live flow.
  */
 class InMemoryEventBus(private val replaySize: Int = 100) : EventBus {
-    private val flow = MutableSharedFlow<ModuleEvent>(
-        replay = replaySize,
-        extraBufferCapacity = replaySize,
-    )
+    private val lock = Any()
+    private val history = ArrayDeque<ModuleEvent>()
+    private val live = MutableSharedFlow<ModuleEvent>(extraBufferCapacity = 64)
 
     override fun publish(event: ModuleEvent) {
-        // tryEmit is safe on a MutableSharedFlow with buffer; it never suspends.
-        flow.tryEmit(event)
+        synchronized(lock) {
+            history.addLast(event)
+            while (history.size > replaySize) history.removeFirst()
+        }
+        live.tryEmit(event)
     }
 
     override fun subscribe(moduleId: String?): Flow<ModuleEvent> {
-        val base: Flow<ModuleEvent> = flow.asSharedFlow()
-        return if (moduleId == null) base else base.filter { it.moduleId == moduleId }
+        val matches: (ModuleEvent) -> Boolean = { moduleId == null || it.moduleId == moduleId }
+        return flow {
+            val replayed = synchronized(lock) { history.toList() }
+            replayed.filter(matches).forEach { emit(it) }
+            live.asSharedFlow().filter(matches).collect { emit(it) }
+        }
     }
 }
 
@@ -588,6 +596,8 @@ internal class BoundModuleContext(
         val owned = if (event.moduleId == moduleId) event else event.copy(moduleId = moduleId)
         bus.publish(owned)
     }
+
+    override fun events(moduleId: String?): Flow<ModuleEvent> = bus.subscribe(moduleId)
 
     override fun settings(): ModuleSettings = settings
 
