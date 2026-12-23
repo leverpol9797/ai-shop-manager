@@ -1023,7 +1023,13 @@ class ChatViewModel(
             override suspend fun recentAudit(limit: Int) = container.database.auditDao().recent(limit).first()
             override fun wooStore(url: String) = container.wooStore(url)
             override fun wooWriter(url: String) = container.wooWriter(url)
-            override fun logReader(): ir.shopmanager.agent.diagnostics.AppLogReader = container.database.logDao()
+            // The Room DAO cannot declare `override` on the agent-layer port without making
+            // `data` depend on `agent`, so it is adapted here, at the composition point.
+            override fun logReader(): ir.shopmanager.agent.diagnostics.AppLogReader =
+                object : ir.shopmanager.agent.diagnostics.AppLogReader {
+                    override fun recent(limit: Int) = container.database.logDao().recent(limit)
+                    override suspend fun clear() = container.database.logDao().clear()
+                }
         }
         fun base() = buildAgentTools(
             services = services,
