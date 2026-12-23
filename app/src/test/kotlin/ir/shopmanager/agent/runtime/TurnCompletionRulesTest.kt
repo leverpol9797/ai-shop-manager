@@ -46,8 +46,13 @@ class TurnCompletionRulesTest {
     }
 
     @Test
-    fun `a turn with a tool card gets no notice`() {
-        assertNull(TurnCompletionRules.emptyTurnNotice(hasVisibleText = false, hasToolCard = true, hasError = false))
+    fun `a tool-only turn says the model gave no final answer`() {
+        // The webfetch bug: the tool ran, its result is on screen, but the model never
+        // wrote an answer. That is a different message from a completely empty turn.
+        assertEquals(
+            TurnCompletionRules.TOOL_ONLY_TURN_NOTICE,
+            TurnCompletionRules.emptyTurnNotice(hasVisibleText = false, hasToolCard = true, hasError = false),
+        )
     }
 
     @Test
