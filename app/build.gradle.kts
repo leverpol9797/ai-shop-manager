@@ -62,6 +62,7 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":data"))
     implementation(project(":agent"))
+    implementation(project(":ui"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.tooling.preview)
