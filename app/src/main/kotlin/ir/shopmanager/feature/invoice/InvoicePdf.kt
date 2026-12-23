@@ -7,7 +7,6 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import androidx.core.content.res.ResourcesCompat
-import ir.shopmanager.R
 import ir.shopmanager.core.common.formatMoney
 import ir.shopmanager.core.common.toPersianDigits
 import ir.shopmanager.core.model.OrderDetail
@@ -79,9 +78,9 @@ object InvoicePdf {
         return file
     }
 
-    /** Vazirmatn from res/font when present; the default typeface is the fallback. */
+    /** Vazirmatn from the shared :ui module resources when present; the default typeface is the fallback. */
     fun vazirmatn(context: Context): Typeface =
-        runCatching { ResourcesCompat.getFont(context, R.font.vazirmatn_regular) }
+        runCatching { ResourcesCompat.getFont(context, ir.shopmanager.ui.R.font.vazirmatn_regular) }
             .getOrNull() ?: Typeface.DEFAULT
 
     private fun paint(typeface: Typeface, size: Float, bold: Boolean = false, color: Int = Color.BLACK): Paint =
