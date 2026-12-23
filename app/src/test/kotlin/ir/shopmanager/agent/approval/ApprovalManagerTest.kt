@@ -11,6 +11,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -181,11 +182,68 @@ class ApprovalManagerTest {
         runCurrent()
         granted.await()
 
-        // A stale turn of A asks while B is active: the engine cannot place it, so it is denied
-        // instead of being matched against B's grant.
-        val stale = manager.request(request(hash = "h1"), sessionId = "s-A")
-        assertEquals(ApprovalDecision.Deny, stale)
+        // A turn of A asks while B is active: it is queued (A keeps running in the background)
+        // but B's grant is not consulted for it, and B (which has no pending dialog) stays the
+        // visible one.
+        val inA = async { manager.request(request(hash = "h1"), sessionId = "s-A") }
+        runCurrent()
         assertNull(manager.current.value)
+        assertTrue(manager.isPending("s-A"))
+
+        // Opening A shows its own dialog; the decision is applied there.
+        manager.startSession("s-A")
+        assertEquals("h1", manager.current.value?.argsHash)
+        manager.resolve(ApprovalDecision.Deny)
+        runCurrent()
+        assertEquals(ApprovalDecision.Deny, inA.await())
+    }
+
+    @Test
+    fun `two conversations each keep their own pending dialog`() = runTest {
+        val manager = ApprovalManager()
+        manager.startSession("s-A")
+        val inA = async { manager.request(request(hash = "h1")) }
+        runCurrent()
+        val inB = async { manager.request(request(hash = "h2"), sessionId = "s-B") }
+        runCurrent()
+        // Only A's dialog is visible while A is open; B waits without blocking A.
+        assertEquals("h1", manager.current.value?.argsHash)
+        assertTrue(manager.isPending("s-B"))
+
+        manager.startSession("s-B")
+        assertEquals("h2", manager.current.value?.argsHash)
+        manager.resolve(ApprovalDecision.ApproveOnce)
+        runCurrent()
+        assertEquals(ApprovalDecision.ApproveOnce, inB.await())
+
+        // Back in A its own dialog is still there and resolves independently.
+        manager.startSession("s-A")
+        assertEquals("h1", manager.current.value?.argsHash)
+        manager.resolve(ApprovalDecision.Deny)
+        runCurrent()
+        assertEquals(ApprovalDecision.Deny, inA.await())
+    }
+
+    @Test
+    fun `cancelling one conversation leaves the other pending`() = runTest {
+        val manager = ApprovalManager()
+        manager.startSession("s-A")
+        val inA = async { manager.request(request(hash = "h1")) }
+        runCurrent()
+        val inB = async { manager.request(request(hash = "h2"), sessionId = "s-B") }
+        runCurrent()
+
+        manager.cancelAll("stop A", sessionId = "s-A")
+        runCurrent()
+        assertEquals(ApprovalDecision.Deny, inA.await())
+        assertNull(manager.current.value)
+        assertTrue(manager.isPending("s-B"))
+
+        manager.startSession("s-B")
+        assertEquals("h2", manager.current.value?.argsHash)
+        manager.resolve(ApprovalDecision.ApproveOnce)
+        runCurrent()
+        assertEquals(ApprovalDecision.ApproveOnce, inB.await())
     }
 
     @Test
@@ -228,38 +286,53 @@ class ApprovalManagerTest {
     }
 
     @Test
-    fun `a late approve for session after a switch is not stored for the new session`() = runTest {
+    fun `a decision after a switch does not reach the old dialog`() = runTest {
         val manager = ApprovalManager()
         manager.startSession("s-A")
         val pending = async { manager.request(request(hash = "h1")) }
         runCurrent()
-        // The user switches to B while A's dialog is still open, then answers it.
+        // The user switches to B while A's dialog is still open: A's dialog is no longer shown,
+        // so there is nothing to decide and the late decision is dropped.
         manager.startSession("s-B")
+        assertNull(manager.current.value)
         manager.resolve(ApprovalDecision.ApproveForSession)
         runCurrent()
-        assertEquals(ApprovalDecision.Deny, pending.await())
+        assertTrue(pending.isActive)
 
-        // B has no grant for the same tool and arguments.
+        // B has no grant for the same tool and arguments: it asks again.
         val inB = async { manager.request(request(hash = "h1")) }
         runCurrent()
         assertEquals("h1", manager.current.value?.argsHash)
         manager.resolve(ApprovalDecision.Deny)
         runCurrent()
         assertEquals(ApprovalDecision.Deny, inB.await())
+
+        // Back in A the original dialog is still pending and resolves on its own.
+        manager.startSession("s-A")
+        assertEquals("h1", manager.current.value?.argsHash)
+        manager.resolve(ApprovalDecision.ApproveOnce)
+        runCurrent()
+        assertEquals(ApprovalDecision.ApproveOnce, pending.await())
     }
 
     @Test
-    fun `requests of two sessions never share one dialog`() = runTest {
+    fun `requests of two sessions never share one waiter`() = runTest {
         val manager = ApprovalManager()
         manager.startSession("s-A")
         val inA = async { manager.request(request(hash = "h1")) }
         runCurrent()
         // Same arguments from another conversation: it must not join A's waiter.
-        val inB = manager.request(request(hash = "h1"), sessionId = "s-B")
-        assertEquals(ApprovalDecision.Deny, inB)
+        val inB = async { manager.request(request(hash = "h1"), sessionId = "s-B") }
+        runCurrent()
         manager.resolve(ApprovalDecision.ApproveOnce)
         runCurrent()
         assertEquals(ApprovalDecision.ApproveOnce, inA.await())
+        assertTrue(inB.isActive)
+
+        manager.startSession("s-B")
+        manager.resolve(ApprovalDecision.Deny)
+        runCurrent()
+        assertEquals(ApprovalDecision.Deny, inB.await())
     }
 
     @Test

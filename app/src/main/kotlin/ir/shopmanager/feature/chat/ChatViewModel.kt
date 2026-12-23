@@ -150,13 +150,8 @@ data class ChatUi(
     val sessionCounts: Map<String, Int> = emptyMap(),
     val items: List<ChatItem> = emptyList(),
     val streaming: String = "",
+    /** Whether the VISIBLE conversation has a turn running; other conversations run independently. */
     val running: Boolean = false,
-    /**
-     * Title of the conversation that owns [running] when it is not the visible one, so the
-     * composer can say «در حال اجرا در گفتگوی دیگر» instead of looking stuck. Null when the
-     * visible conversation owns the turn (or nothing runs).
-     */
-    val runningSessionTitle: String? = null,
     val pendingApproval: PendingApproval? = null,
     val notConfigured: Boolean = false,
     val availableModels: List<String> = emptyList(),
@@ -214,21 +209,18 @@ class ChatViewModel(
     /** Queues approval requests, remembers session grants and mirrors the shown one into [_ui]. */
     private val approvals = ApprovalManager(container.logger)
 
-    /** Serializes creation and shutdown of [kmpRuntime]. */
+    /** Serializes creation and shutdown of the runtimes in [runtimes]. */
     private val runtimeMutex = Mutex()
 
     /**
-     * One KMP runtime for the current conversation, kept across turns so its durable `.flog`
-     * session owns the history instead of re-flattening the whole app history every turn.
-     * Null until the first KMP turn or after a close. Written under [runtimeMutex]; volatile so
-     * [cancel] can read it without taking the lock.
+     * One KMP runtime per conversation, kept across turns so its durable `.flog` session owns
+     * the history instead of re-flattening the whole app history every turn. Separate profiles
+     * let two conversations run a turn at the same time. Written under [runtimeMutex].
      */
-    @Volatile
-    private var kmpRuntime: KmpAgentRuntime? = null
+    private val runtimes = HashMap<String, KmpAgentRuntime>()
 
-    /** Construction inputs of [kmpRuntime]; a mismatch recreates it on the next turn. */
-    @Volatile
-    private var kmpRuntimeKey: RuntimeKey? = null
+    /** Construction inputs of each runtime; a mismatch recreates it on the next turn. */
+    private val runtimeKeys = HashMap<String, RuntimeKey>()
 
     private var countsJob: Job? = null
     /**
@@ -244,11 +236,20 @@ class ChatViewModel(
     private val history = mutableListOf<ChatMessage>()
 
     /**
-     * The turn in flight, if any. It keeps running when the user opens or creates another
-     * conversation; only [cancel] stops it. Null between turns.
+     * Turns in flight, at most one per conversation. A turn keeps running when the user opens
+     * or creates another conversation, and a second conversation may start its own turn at the
+     * same time (each has its own runtime); only [cancel] stops a turn. Guarded by [turnLock].
      */
-    @Volatile
-    private var runningTurn: RunningTurn? = null
+    private val runningTurns = LinkedHashMap<String, RunningTurn>()
+
+    /** Guards [runningTurns]; only in-memory reads and writes are done under it. */
+    private val turnLock = Any()
+
+    /** The turn of [sessionId], if one runs there. */
+    private fun turnOf(sessionId: String): RunningTurn? = synchronized(turnLock) { runningTurns[sessionId] }
+
+    /** Every running turn, oldest start first. */
+    private fun turnsSnapshot(): List<RunningTurn> = synchronized(turnLock) { runningTurns.values.toList() }
 
     /**
      * Serializes loading a conversation into [history] with persisting a finished turn's
@@ -304,8 +305,11 @@ class ChatViewModel(
 
     private fun newSessionId() = "s-" + UUID.randomUUID().toString().take(13)
 
-    /** Whether a turn is running, in this or in another conversation (the stop button's state). */
-    private fun isTurnRunning(): Boolean = runningTurn != null
+    /** Whether any turn is running anywhere (the global running indicator). */
+    private fun isAnyTurnRunning(): Boolean = synchronized(turnLock) { runningTurns.isNotEmpty() }
+
+    /** Whether the visible conversation has a turn running (its composer's state). */
+    private fun isTurnRunning(): Boolean = turnOf(_ui.value.sessionId) != null
 
     /**
      * Binds the approval manager to the conversation that owns the visible dialog: the running
@@ -314,7 +318,7 @@ class ChatViewModel(
      * whose conversation was deleted is skipped: it no longer has a conversation to ask for.
      */
     private fun bindApprovalScope() {
-        approvals.startSession(runningTurn?.takeIf { !it.abandoned }?.sessionId ?: _ui.value.sessionId)
+        approvals.startSession(_ui.value.sessionId)
     }
 
     /** Short turn id correlating the log lines of one UI turn; never contains user data. */
@@ -405,9 +409,10 @@ class ChatViewModel(
         viewModelScope.launch { approvals.resolve(decision) }
     }
 
-    /** Denies every queued approval, e.g. from the dialog's «لغو همه». */
+    /** Denies the queued approvals of the visible conversation, e.g. from the dialog's «لغو همه». */
     fun cancelAllApprovals() {
-        viewModelScope.launch { approvals.cancelAll() }
+        val sessionId = _ui.value.sessionId
+        viewModelScope.launch { approvals.cancelAll("لغو همه", sessionId) }
     }
 
     fun newSession() {
@@ -431,10 +436,8 @@ class ChatViewModel(
             modelsError = _ui.value.modelsError,
             activeToolCount = _ui.value.activeToolCount,
             mcpConnectedCount = _ui.value.mcpConnectedCount,
-            // A turn of another conversation may still run: the stop control must stay
-            // reachable and must say which conversation it would stop.
-            running = isTurnRunning(),
-            runningSessionTitle = runningTurn?.title,
+            // Turns of other conversations may still run; the new conversation starts idle.
+            running = false,
             // Its approval dialog stays open too: it belongs to the running turn's
             // conversation, not to the new one (the collector keeps it up to date).
             pendingApproval = _ui.value.pendingApproval,
@@ -517,7 +520,7 @@ class ChatViewModel(
                 }
                 // The turn of this conversation is still live: show its transcript and its
                 // model history instead of the rows persisted so far (only the user message).
-                val liveTurn = runningTurn?.takeIf { it.sessionId == session.id }
+                val liveTurn = turnOf(session.id)
                 if (liveTurn != null) {
                     history.clear()
                     history.addAll(liveTurn.history)
@@ -526,10 +529,8 @@ class ChatViewModel(
                     sessionId = session.id,
                     items = liveTurn?.items?.toList() ?: items,
                     streaming = liveTurn?.streaming.orEmpty(),
-                    // The stop control stays available while a turn of another conversation
-                    // runs; its title tells the user which conversation it would stop.
-                    running = isTurnRunning(),
-                    runningSessionTitle = runningTurn?.takeIf { it.sessionId != session.id }?.title,
+                    // The opened conversation owns its composer state.
+                    running = liveTurn != null,
                 )
                 // Switching conversations drops the previous one's "always" grants, unless a
                 // turn of another conversation is still running: its dialog stays its own.
@@ -554,12 +555,15 @@ class ChatViewModel(
         approvals.endSession(session.id)
         // A turn of the deleted conversation must not re-create its rows when it finishes; it
         // keeps running (its result is simply discarded) because only the stop button cancels.
-        runningTurn?.let { turn ->
+        turnOf(session.id)?.let { turn ->
             if (turn.sessionId == session.id) {
                 turn.abandoned = true
                 container.logger.i("Chat", "${turn.tag} session ${session.id} deleted while its turn runs; result will be discarded")
             }
         }
+        // Its dialog can no longer be answered: deny the requests it is waiting on, so the turn
+        // cannot stay suspended on an approval forever.
+        viewModelScope.launch { runCatching { approvals.cancelAll("گفتگو حذف شد", session.id) } }
         viewModelScope.launch {
             // Deleting and the possible switch to a new conversation are serialized with a
             // finished turn's persistence: otherwise the turn's replace could re-create the
@@ -616,6 +620,8 @@ class ChatViewModel(
         }
         val sessionId = _ui.value.sessionId
         val turnTag = newTurnTag()
+        // One snapshot for the whole turn: the shared field may change while it runs.
+        val mcpServers = enabledMcpServers
         // Text files are inlined into the content (the provider also formats text attachments,
         // but the persisted turn and the KMP engine only see plain content). Images travel as
         // binary attachments, which both the provider and the runtime understand.
@@ -668,14 +674,11 @@ class ChatViewModel(
             history = TurnHistorySnapshot.fork(history),
             items = _ui.value.items.toMutableList(),
         )
-        runningTurn = turn
-        // The composer of every conversation shows the running state (one turn at a time), with
-        // the title of the conversation that owns the turn when the user is looking elsewhere.
+        synchronized(turnLock) { runningTurns[turn.sessionId] = turn }
+        // The visible conversation shows its own run; other conversations keep running without
+        // changing what is on screen.
         _ui.value = _ui.value.copy(
             running = true,
-            runningSessionTitle = turn.title.takeIf {
-                !TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)
-            },
             streaming = "",
             notConfigured = false,
         )
@@ -707,7 +710,7 @@ class ChatViewModel(
             // insert could land after the full-history replace at the end of the turn and
             // duplicate the message (or re-create the rows it just wrote).
             runCatching { container.sessionStore.saveMessage(turn.sessionId, outgoing) }
-            for (server in enabledMcpServers) {
+            for (server in mcpServers) {
                 val headerName = server.headerName?.takeIf { it.isNotBlank() }
                 val headerValue = headerName?.let { container.secretStore.get(McpServerRepository.headerKey(server.id)) }
                 val client = McpClient(
@@ -811,17 +814,16 @@ class ChatViewModel(
             // history, so later turns send only the new message instead of the whole
             // transcript. A different session, base URL, model or key replaces it.
             val runtime = runtimeFor(RuntimeKey(turn.sessionId, settings.providerBaseUrl, turn.model, apiKey), auditRecorder)
-            runtime.approvalGate = turnGate
-            // Stamp this turn's id on the runtime lines; the runtime itself is reused.
-            runtime.turnTag = turnTag
             try {
-                runtime.runTurn(request, sink)
+                // The gate and the turn tag travel with the call: the runtime instance is shared
+                // by the turns of this conversation and another conversation runs its own.
+                runtime.runTurn(request, sink, gate = turnGate)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // A cancelled turn must still shut its runtime down: the runtime executes the
                 // turn decoupled from this collector, and shutdown()'s Mutex would throw in
                 // the already cancelled context, leaking it. [cancel] closes it too; the
                 // second close is a no-op.
-                releaseRuntime()
+                releaseRuntime(turn.sessionId)
                 throw e
             }
             val finalText = turn.streaming
@@ -868,27 +870,25 @@ class ChatViewModel(
                     }
                 }
                 // A dialog of this turn must not outlive it: after a cancel or a crash its gate
-                // could still be suspended on an approval the user can no longer mean.
-                withContext(NonCancellable) { runCatching { approvals.cancelAll("پایان نوبت") } }
-                // A switch happened while this turn ran: its runtime no longer belongs to the
-                // visible conversation. Released before the turn is cleared, so no new turn can
-                // pick it up in between (releaseRuntime is safe in a cancelled coroutine).
-                if (_ui.value.sessionId != turn.sessionId) releaseRuntime()
-                if (runningTurn === turn) runningTurn = null
-                // The dialog of the finished turn is gone: the visible conversation owns the
-                // approval scope again (this also drops the turn conversation's grants).
-                approvals.startSession(_ui.value.sessionId)
+                // could still be suspended on an approval the user can no longer mean. Scoped to
+                // this conversation, so a turn still running elsewhere keeps its dialog.
+                withContext(NonCancellable) { runCatching { approvals.cancelAll("پایان نوبت", turn.sessionId) } }
+                synchronized(turnLock) {
+                    if (runningTurns[turn.sessionId] === turn) runningTurns.remove(turn.sessionId)
+                }
                 val ownsVisible = TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, turn.sessionId)
-                _ui.value = _ui.value.copy(
-                    running = isTurnRunning(),
-                    // Cleared together with the turn: a later conversation must not claim it.
-                    runningSessionTitle = runningTurn
-                        ?.takeIf { !TurnHistorySnapshot.ownsVisibleSession(_ui.value.sessionId, it.sessionId) }
-                        ?.title,
-                    streaming = if (ownsVisible) "" else _ui.value.streaming,
-                    // The visible transcript includes the text flushed above.
-                    items = if (ownsVisible) turn.items.toList() else _ui.value.items,
-                )
+                // The runtime of a finished conversation is closed unless another turn of it
+                // (started from a stale screen) is still running. Released before the entry is
+                // gone, so no new turn can pick it up in between; safe in a cancelled coroutine.
+                if (!isTurnRunning()) {
+                    withContext(NonCancellable) { runCatching { releaseRuntime(turn.sessionId) } }
+                }
+                if (ownsVisible) {
+                    // The visible conversation finished: its composer unlocks, and the scope of
+                    // its grants is rebound (a grant never outlives its conversation's turn).
+                    approvals.startSession(turn.sessionId)
+                    _ui.value = _ui.value.copy(running = false, streaming = "", items = turn.items.toList())
+                }
             }
         }
     }
@@ -898,13 +898,15 @@ class ChatViewModel(
      * one it was built with. The caller's turn keeps it alive for the next turn.
      */
     private suspend fun runtimeFor(key: RuntimeKey, recorder: AuditRecorder): KmpAgentRuntime = runtimeMutex.withLock {
-        val existing = kmpRuntime
-        if (existing != null && kmpRuntimeKey == key) return existing
-        kmpRuntime = null
-        kmpRuntimeKey = null
+        val existing = runtimes[key.sessionId]
+        if (existing != null && runtimeKeys[key.sessionId] == key) return existing
+        runtimes.remove(key.sessionId)
+        runtimeKeys.remove(key.sessionId)
         withContext(NonCancellable) { runCatching { existing?.close() } }
         val created = KmpAgentRuntime(
-            storeDir = java.io.File(appContext.noBackupFilesDir, "agent-runtime"),
+            // One profile per conversation: separate runtime sessions can run at the same time,
+            // and each conversation keeps its own durable history.
+            storeDir = java.io.File(java.io.File(appContext.noBackupFilesDir, "agent-runtime"), key.sessionId),
             apiKeyProvider = { key.apiKey },
             baseUrl = key.baseUrl,
             model = key.model,
@@ -913,8 +915,8 @@ class ChatViewModel(
             transcriptMaxChars = settings.transcriptMaxChars,
             maxInputTextChars = settings.kmpInputTextChars,
         )
-        kmpRuntime = created
-        kmpRuntimeKey = key
+        runtimes[key.sessionId] = created
+        runtimeKeys[key.sessionId] = key
         created
     }
 
@@ -922,13 +924,15 @@ class ChatViewModel(
      * Closes the cached KMP runtime, if any. Runs under [NonCancellable] because shutdown takes a
      * Mutex: in a cancelled context that lock throws and the runtime would leak.
      */
-    private suspend fun releaseRuntime() {
+    private suspend fun releaseRuntime(sessionId: String? = null) {
         withContext(NonCancellable) {
             runtimeMutex.withLock {
-                val runtime = kmpRuntime
-                kmpRuntime = null
-                kmpRuntimeKey = null
-                runCatching { runtime?.close() }
+                val ids = if (sessionId == null) runtimes.keys.toList() else listOfNotNull(sessionId.takeIf { it in runtimes })
+                ids.forEach { id ->
+                    val runtime = runtimes.remove(id)
+                    runtimeKeys.remove(id)
+                    runCatching { runtime?.close() }
+                }
             }
         }
     }
@@ -940,25 +944,25 @@ class ChatViewModel(
      * even though the turn's coroutine is already cancelled.
      */
     fun cancel() {
-        // The turn may belong to a conversation the user already switched away from: the stop
-        // button always stops the one turn that is running, whichever session is visible.
-        val turn = runningTurn
+        // The stop button stops the turn of the visible conversation only: a turn running in
+        // another conversation is left alone (its own screen has its own stop button).
+        val turn = turnOf(_ui.value.sessionId)
         // Read before the launch: by the time the block runs the job may already be cancelled.
         val activeTurn = turn?.job?.isActive == true
         turn?.tag?.let { container.logger.i("Chat", "$it cancel requested active=$activeTurn session=${turn.sessionId}") }
+        val runtime = turn?.let { synchronized(turnLock) { runtimes[it.sessionId] } }
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             withContext(NonCancellable) {
                 // Deny pending approvals first: a gate call suspended on an approval resumes
                 // with Deny, so the turn can finish instead of waiting forever.
-                approvals.cancelAll()
+                turn?.let { approvals.cancelAll("لغو شد", it.sessionId) }
                 if (activeTurn) {
                     // The runtime runs the turn decoupled from this collector; without its
                     // interrupt the model call would keep running after the job is cancelled.
                     // cancel() only interrupts (it waits for the turn to finish), so shutdown
                     // runs afterwards and cannot be blocked behind the interrupt.
-                    kmpRuntime?.cancel()
+                    runtime?.cancel()
                     turn?.job?.cancel()
-                    releaseRuntime()
                 }
             }
         }

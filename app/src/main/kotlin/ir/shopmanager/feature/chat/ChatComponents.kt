@@ -265,12 +265,11 @@ private fun StatusText(text: String, maxLines: Int = 1, modifier: Modifier = Mod
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Input row. While the agent runs the send action is replaced by a visible «توقف» button;
- * Enter (IME send) submits, and very long input shows a character counter.
+ * Input row. While the agent runs in this conversation the send action is replaced by a visible
+ * «توقف» button; Enter (IME send) submits, and very long input shows a character counter.
  *
- * [runningInTitle] names the conversation that owns a run started elsewhere: the composer of
- * every conversation stays locked (the runtime admits one turn at a time) but says why, so the
- * user does not think this conversation is the one working.
+ * [running] is the state of the VISIBLE conversation only: other conversations run in the
+ * background, each with its own runtime, and do not lock this composer.
  */
 @Composable
 fun ChatComposer(
@@ -280,7 +279,6 @@ fun ChatComposer(
     onSend: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
-    runningInTitle: String? = null,
 ) {
     val tooLong = value.length > COMPOSER_HARD_LIMIT
     Row(modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.Bottom) {
@@ -288,13 +286,13 @@ fun ChatComposer(
             value = value,
             onValueChange = { if (it.length <= COMPOSER_HARD_LIMIT) onValueChange(it) },
             modifier = Modifier.weight(1f),
-            placeholder = { Text(RunningTurnIndicator.composerPlaceholderFa(running, runningInTitle)) },
+            placeholder = { Text(RunningTurnIndicator.composerPlaceholderFa(running)) },
             maxLines = 5,
             enabled = !running,
             isError = tooLong,
             supportingText = when {
-                RunningTurnIndicator.composerSupportFa(runningInTitle) != null -> {
-                    { Text(RunningTurnIndicator.composerSupportFa(runningInTitle).orEmpty()) }
+                RunningTurnIndicator.composerSupportFa(running) != null -> {
+                    { Text(RunningTurnIndicator.composerSupportFa(running).orEmpty()) }
                 }
                 value.length > COMPOSER_COUNTER_THRESHOLD -> {
                     { Text("${value.length.toPersianCount()} / ${COMPOSER_HARD_LIMIT.toPersianCount()}") }

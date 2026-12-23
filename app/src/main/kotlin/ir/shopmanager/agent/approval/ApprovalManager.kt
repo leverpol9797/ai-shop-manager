@@ -20,13 +20,17 @@ import kotlinx.coroutines.sync.withLock
  * - survives configuration changes: the pending request lives in a StateFlow the UI can re-display,
  * - resolves every waiter on cancel so a turn can never hang forever.
  *
- * Grants are strictly scoped to one conversation. The host binds the conversation the user is
- * looking at with [startSession] (and ends a deleted one with [endSession]); a grant is only
- * consulted for a request that belongs to that same conversation. A request that belongs to any
- * other conversation - e.g. a turn that outlived a conversation switch - is denied instead of
- * being matched against the wrong grants, and a late decision for it can neither grant nor
- * approve anything. When no conversation is bound, requests still prompt but nothing is ever
- * remembered, so `ApproveForSession` degrades to a one-time approval instead of leaking.
+ * Several conversations can run turns at the same time, so the manager keeps one pending dialog
+ * per conversation: [current] is the one of the conversation the user is looking at
+ * ([startSession]), and [isPending] tells whether another conversation is waiting. A decision
+ * ([resolve]) always applies to the conversation shown in [current], and only while that
+ * conversation is still the active one.
+ *
+ * Grants are strictly scoped to one conversation. A grant is only consulted for a request that
+ * belongs to that same conversation, and a decision for a request of a conversation that is no
+ * longer active is denied instead of being matched against the wrong grants. When no conversation
+ * is bound, requests still prompt but nothing is ever remembered, so `ApproveForSession` degrades
+ * to a one-time approval instead of leaking.
  *
  * The model never decides here: this class only carries the human decision from the UI.
  */
@@ -49,12 +53,16 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
     private val queue = ArrayDeque<ScopedRequest>()
     private val waiters = LinkedHashMap<WaiterKey, CompletableDeferred<ApprovalDecision>>()
 
-    /** Key of the request shown in [_current]; null when no dialog is open. */
-    private var currentKey: WaiterKey? = null
+    /**
+     * The request shown per conversation. Several turns may wait at once, but the dialog of a
+     * conversation that is not visible is only shown when the user opens that conversation.
+     */
+    private val shown = LinkedHashMap<String?, ScopedRequest>()
 
     /**
-     * Guards [activeSessionId] and [sessionGrants]. It is only ever held for in-memory reads and
-     * writes (never across a suspension), so it cannot deadlock with [mutex].
+     * Guards [activeSessionId], [sessionGrants] and [shown]. It is only ever held for in-memory
+     * reads and writes (never across a suspension), and never taken before [mutex]: the lock
+     * order is always [mutex] then this one, so the two cannot deadlock.
      */
     private val grantLock = Any()
 
@@ -81,16 +89,11 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
     /**
      * Asks for [approval] on behalf of [sessionId].
      *
-     * The request is only accepted for the active conversation (or when none is bound at all).
-     * A remembered grant is reused only for that same conversation, so a turn that outlives a
-     * conversation switch cannot borrow the new conversation's grants. Anything else is denied:
-     * the engine cannot determine which chat the call belongs to, and guessing would be unsafe.
+     * A remembered grant is reused only for that same conversation. A request of a conversation
+     * that is not the visible one is queued, not denied: its turn keeps running in the
+     * background and its dialog appears when the user opens that conversation.
      */
     suspend fun request(approval: PendingApproval, sessionId: String?): ApprovalDecision {
-        if (!isActive(sessionId)) {
-            logger?.w("Approval", "denied ${approval.toolName} risk=${approval.risk}: request from an inactive session")
-            return ApprovalDecision.Deny
-        }
         // The waiter is registered under the lock, but awaited outside it: resolving takes the
         // same lock, so awaiting inside withLock would deadlock the turn forever.
         val waiter = mutex.withLock {
@@ -114,34 +117,40 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
     /** Called by the UI with the user's choice for the currently shown request. */
     suspend fun resolve(decision: ApprovalDecision) {
         mutex.withLock {
-            val current = _current.value ?: return
-            val key = currentKey ?: return
+            val entry = synchronized(grantLock) { shown[activeSessionId] } ?: return
+            val current = entry.approval
             // A decision for a request of a conversation that is no longer active is ambiguous:
             // the user may already be looking at another chat. Deny instead of applying it.
-            val effective = if (isActive(key.sessionId)) decision else ApprovalDecision.Deny
+            val effective = if (isActive(entry.sessionId)) decision else ApprovalDecision.Deny
             if (effective != decision) {
                 logger?.w("Approval", "decision for ${current.toolName} denied: session is no longer active")
             }
-            if (effective == ApprovalDecision.ApproveForSession && recordGrant(key.sessionId, current)) {
+            if (effective == ApprovalDecision.ApproveForSession && recordGrant(entry.sessionId, current)) {
                 logger?.i("Approval", "session grant stored ${current.toolName} risk=${current.risk}")
             }
             _history.value = (_history.value + ApprovalRecord(current, effective, System.currentTimeMillis())).takeLast(50)
-            // Clear before pumping: pump() returns early while a request is still shown.
-            _current.value = null
-            currentKey = null
-            waiters.remove(key)?.complete(effective)
+            synchronized(grantLock) { shown.remove(entry.sessionId) }
+            waiters.remove(entry.key)?.complete(effective)
             pump()
         }
     }
 
-    /** Denies everything pending, e.g. when the user stops the turn or leaves the screen. */
-    suspend fun cancelAll(reason: String = "لغو شد") {
+    /**
+     * Denies pending requests, e.g. when the user stops a turn or leaves the screen.
+     *
+     * [sessionId] limits it to the requests of one conversation (a stopped turn must not deny
+     * the dialogs of turns still running elsewhere); null cancels every request.
+     */
+    suspend fun cancelAll(reason: String = "لغو شد", sessionId: String? = null) {
         mutex.withLock {
-            waiters.values.forEach { it.complete(ApprovalDecision.Deny) }
-            waiters.clear()
-            queue.clear()
-            _current.value = null
-            currentKey = null
+            val keys = waiters.keys.filter { sessionId == null || it.sessionId == sessionId }
+            keys.forEach { key -> waiters.remove(key)?.complete(ApprovalDecision.Deny) }
+            queue.removeAll { sessionId == null || it.sessionId == sessionId }
+            synchronized(grantLock) {
+                val shownKeys = shown.keys.filter { sessionId == null || it == sessionId }
+                shownKeys.forEach { shown.remove(it) }
+            }
+            refreshCurrent()
             logger?.i("Approval", "cancelled pending approvals: $reason")
         }
     }
@@ -156,22 +165,34 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
             activeSessionId = sessionId
             sessionGrants = sessionGrants.filterKeys { it == sessionId }
         }
+        // The visible dialog changes with the conversation: show its pending request, if any.
+        _current.value = synchronized(grantLock) { shown[activeSessionId]?.approval }
     }
 
     /**
-     * Ends the scope of a deleted conversation: its grants are dropped and, when it was the
+     * Ends the scope of a deleted conversation: its grants are dropped and its pending dialog is
+     * forgotten (its waiter is denied by the caller's cancel of that turn). When it was the
      * active one, nothing is active until the host binds its successor.
      */
     fun endSession(sessionId: String) {
         synchronized(grantLock) {
             sessionGrants = sessionGrants - sessionId
-            if (activeSessionId == sessionId) activeSessionId = null
+            shown.remove(sessionId)
+            if (activeSessionId == sessionId) {
+                activeSessionId = null
+                _current.value = null
+            }
         }
     }
 
     /** Drops every remembered grant, e.g. on a forced reset of the approval scope. */
     fun clearSessionGrants() {
         synchronized(grantLock) { sessionGrants = emptyMap() }
+    }
+
+    /** Whether [sessionId] has a request waiting for a decision (its dialog is not necessarily shown). */
+    fun isPending(sessionId: String): Boolean = synchronized(grantLock) {
+        shown[sessionId] != null || queue.any { it.sessionId == sessionId }
     }
 
     private fun activeSession(): String? = synchronized(grantLock) { activeSessionId }
@@ -201,22 +222,32 @@ class ApprovalManager(private val logger: AppLogger? = null) : ApprovalGate {
 
     /** Must be called while [mutex] is held. */
     private fun pump() {
-        if (_current.value != null) return
-        while (queue.isNotEmpty()) {
-            val next = queue.removeFirst()
-            if (!waiters.containsKey(next.key)) continue
-            // The conversation may have been left while this request waited in the queue: deny it
-            // rather than showing its dialog in another chat.
-            if (!isActive(next.sessionId)) {
-                waiters.remove(next.key)?.complete(ApprovalDecision.Deny)
-                continue
+        var moved = true
+        while (moved) {
+            moved = false
+            val pending = queue.toList()
+            for (next in pending) {
+                if (!waiters.containsKey(next.key)) {
+                    queue.remove(next)
+                    moved = true
+                    continue
+                }
+                // One dialog per conversation: a second request of the same conversation
+                // waits until the shown one is decided.
+                val taken = synchronized(grantLock) {
+                    if (shown.containsKey(next.sessionId)) false else { shown[next.sessionId] = next; true }
+                }
+                if (!taken) continue
+                queue.remove(next)
+                moved = true
             }
-            _current.value = next.approval
-            currentKey = next.key
-            return
         }
-        _current.value = null
-        currentKey = null
+        refreshCurrent()
+    }
+
+    /** Must be called while [mutex] is held; mirrors the active conversation's dialog into the UI. */
+    private fun refreshCurrent() {
+        _current.value = synchronized(grantLock) { shown[activeSessionId]?.approval }
     }
 
     data class ApprovalRecord(val request: PendingApproval, val decision: ApprovalDecision, val at: Long)

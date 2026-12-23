@@ -76,8 +76,8 @@ import kotlinx.serialization.json.jsonObject
  * - **Provider settings.** [baseUrl], [model] and [apiKeyProvider] are fixed when the runtime is
  *   created; the provider fields of [TurnRequest] are ignored.
  * - **Approvals.** The runtime exposes live [SessionItem.Approval] items with `approve(scope)` /
- *   `deny(reason)`. The port has no approval handle, so the UI can attach an [ApprovalGate] through
- *   [approvalGate]; without one every approval is denied with a Persian message (never auto-approved).
+ *   `deny(reason)`. The port has no approval handle, so the caller passes an [ApprovalGate] to
+ *   [runTurn]; without one every approval is denied with a Persian message (never auto-approved).
  *
  * The messages the runtime produces (the assistant reply and each tool call/result) are reported
  * back as [TurnUpdate.MessageProduced], because the runtime keeps its own durable history and the
@@ -112,28 +112,37 @@ class KmpAgentRuntime(
     private val maxSubagentDepth: Int = DEFAULT_MAX_SUBAGENT_DEPTH,
     /** Maximum number of subagent turns running at once. Must be >= 1. */
     private val maxConcurrentSubagents: Int = DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+) : AgentRuntimePort {
+
     /**
      * Short correlation id of the UI turn (e.g. `turn=1a2b3c4d`) stamped on every log line this
      * adapter writes, so a runtime line can be matched with the ChatViewModel lines of the same
-     * turn. Null keeps the old format. Set per turn because one runtime is reused.
+     * turn. Set right before [runTurn] and copied into that turn's scope, so two conversations
+     * running at once never share it. Null keeps the old format.
      */
-    initialTurnTag: String? = null,
-) : AgentRuntimePort {
-
     @Volatile
-    var turnTag: String? = initialTurnTag
+    var turnTag: String? = null
 
-    /** Log prefix of the current turn: `turn=<tag> ` or empty, never a key or message text. */
-    private fun tagPrefix(): String = turnTag?.let { "$it " }.orEmpty()
+    /**
+     * Everything that belongs to ONE turn. The adapter is shared by the turns of a conversation
+     * (one turn at a time on the runtime session), and several conversations may run at the same
+     * time, so nothing here may live on the instance itself.
+     */
+    private class TurnScope(
+        val tag: String?,
+        val gate: ApprovalGate?,
+        val tools: List<AgentTool>,
+    ) {
+        /** Log prefix of this turn: `turn=<tag> ` or empty, never a key or message text. */
+        fun tagPrefix(): String = tag?.let { "$it " }.orEmpty()
+
+        /** Images of this turn, read by [imageContributor] while the prompt prefix is captured. */
+        @Volatile
+        var images: List<ModelMessage> = emptyList()
+    }
 
     override val engineId: String = ENGINE_ID
 
-    /**
-     * UI-bound approval gate. When set, runtime approval requests suspend until the user decides;
-     * when null, approvals are denied so a turn can never hang or run a sensitive tool silently.
-     */
-    @Volatile
-    var approvalGate: ApprovalGate? = null
 
     /** Serializes turn admission; the runtime session itself runs one turn at a time. */
     private val turnMutex = Mutex()
@@ -141,8 +150,7 @@ class KmpAgentRuntime(
     /**
      * Held by [runTurn] from admission to completion, when [turnMutex] is released early by
      * [shutdown] waiting on it. A cancelled turn can outlive its runtime's shutdown; without this
-     * guard a replacement runtime could start a turn while the old one still winds down and the
-     * old turn's `finally` would then clear the new turn's [pendingImages].
+     * guard a replacement runtime could start a turn while the old one still winds down.
      */
     private val turnFinished = Mutex()
 
@@ -165,33 +173,27 @@ class KmpAgentRuntime(
     private var currentHandle: TurnHandle? = null
 
     /**
-     * Image prefix messages of the turn in progress, set in [runTurn] under [turnMutex] and read by
-     * [pendingImageContributor] while that turn captures its prompt prefix.
+     * Scope of the turn holding [turnMutex]. The child binding factory runs on the runtime's own
+     * coroutines while that turn is in progress, but the turn cannot finish before its children,
+     * so the value is stable for the child's lifetime.
      */
     @Volatile
-    private var pendingImages: List<ModelMessage> = emptyList()
+    private var currentScope: TurnScope? = null
+
 
     /**
-     * App tools of the turn in progress. The child binding factory ([childBinding]) runs on the
-     * runtime's own coroutines, outside [runTurn]'s call stack, so it cannot receive them as
-     * parameters; it reads this snapshot instead. Set under [turnMutex] and cleared in the finally.
+     * Hands the turn's images to the runtime's prompt prefix. The runtime calls contributors once
+     * at turn start ([PromptAssembler.captureTurnStartPrefix]); this app uses the hook only to
+     * carry images the runtime would otherwise drop.
      */
-    @Volatile
-    private var lastTurnTools: List<AgentTool> = emptyList()
-
-    /**
-     * Hands [pendingImages] to the runtime's prompt prefix. The runtime calls contributors once at
-     * turn start ([PromptAssembler.captureTurnStartPrefix]); this app uses the hook only to carry
-     * images the runtime would otherwise drop.
-     */
-    private val pendingImageContributor = ContextContributor { request ->
-        val images = pendingImages
+    private fun imageContributor(scope: TurnScope) = ContextContributor { request ->
+        val images = scope.images
         if (images.isEmpty()) {
             null
         } else {
             logger?.i(
                 "KmpRuntime",
-                "${tagPrefix()}image contribution images=${images.sumOf { it.images.size }} budget=${request.maxChars}",
+                "${scope.tagPrefix()}image contribution images=${images.sumOf { it.images.size }} budget=${request.maxChars}",
             )
             ContextContribution(namespace = IMAGE_CONTEXT_NAMESPACE, prefixMessages = images)
         }
@@ -202,7 +204,7 @@ class KmpAgentRuntime(
      * message has none the runtime can carry. Text is left out on purpose: the turn's own text
      * already travels as [InputPart.Text], so repeating it here would duplicate it in the prompt.
      */
-    private fun imageMessagesOf(history: List<ChatMessage>): List<ModelMessage> {
+    private fun imageMessagesOf(history: List<ChatMessage>, scope: TurnScope): List<ModelMessage> {
         val trigger = history.lastOrNull { it.role == Role.User } ?: return emptyList()
         val images = trigger.attachments.mapNotNull { attachment ->
             val mime = AttachmentInputRules.canonicalMime(attachment.mimeType)
@@ -218,32 +220,41 @@ class KmpAgentRuntime(
         if (images.isEmpty()) return emptyList()
         if (!AttachmentInputRules.isModelKnownToAcceptImages(model)) {
             // The runtime would reject the image later; say it now, with no content in the line.
-            logger?.w("KmpRuntime", "${tagPrefix()}model '$model' is not known to accept images; the attached image may be refused")
+            logger?.w("KmpRuntime", "${scope.tagPrefix()}model '$model' is not known to accept images; the attached image may be refused")
         }
         return listOf(ModelMessage(role = "user", content = "", images = images))
     }
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    override suspend fun runTurn(request: TurnRequest, sink: TurnSink) {
+    /**
+     * Runs one turn. [gate] is the approval gate of the app conversation this turn belongs to:
+     * it is passed per call (never stored on the instance) so two turns of two conversations
+     * cannot answer each other's approvals.
+     */
+    override suspend fun runTurn(request: TurnRequest, sink: TurnSink) = runTurn(request, sink, gate = null)
+
+    /** [runTurn] with the approval gate of the calling conversation. */
+    suspend fun runTurn(request: TurnRequest, sink: TurnSink, gate: ApprovalGate?) {
+        val scope = TurnScope(tag = turnTag, gate = gate, tools = request.tools)
         turnFinished.withLock {
-            runTurnLocked(request, sink)
+            runTurnLocked(request, sink, scope)
         }
     }
 
-    private suspend fun runTurnLocked(request: TurnRequest, sink: TurnSink) {
+    private suspend fun runTurnLocked(request: TurnRequest, sink: TurnSink, scope: TurnScope) {
         turnMutex.withLock {
             val lastUser = request.history.lastOrNull { it.role == Role.User }
             if (lastUser == null || (lastUser.content.isBlank() && lastUser.attachments.isEmpty())) {
                 sink.emit(TurnUpdate.Failed("پیام کاربر خالی است؛ چیزی برای ارسال به موتور عامل وجود ندارد."))
                 return
             }
+            currentScope = scope
             try {
                 val (activeSession, isNewSession) = openSession(request)
-                // Images of this turn, delivered to the model through the contributor below; cleared
-                // per turn so a later turn never re-sends an earlier image.
-                pendingImages = imageMessagesOf(request.history)
-                lastTurnTools = request.tools
+                // Images of this turn, delivered to the model through the contributor below; they
+                // live in the turn's scope, so a later turn never re-sends an earlier image.
+                scope.images = imageMessagesOf(request.history, scope)
                 val toolProviders = mutableListOf<ToolProvider>(ShopToolProvider(request.tools, recorder = recorder))
                 if (subagentsEnabled) {
                     toolProviders += SubagentToolProvider(
@@ -276,7 +287,7 @@ class KmpAgentRuntime(
                     // (SessionProjector.kt:217). A ContextContributor's prefix messages do reach
                     // ModelRequest.messages with their images (PromptAssembler.kt:190-209), so the
                     // image is sent from there.
-                    contextContributors = listOf(pendingImageContributor),
+                    contextContributors = listOf(imageContributor(scope)),
                 )
                 val input = buildTurnInput(request.history, isNewSession)
                 if (input == null) {
@@ -294,22 +305,21 @@ class KmpAgentRuntime(
                 val imageCount = input.parts.count { it is InputPart.Image }
                 val textParts = input.parts.count { it is InputPart.Text }
                 // Counts only: image bytes and file names never reach the log.
-                logger?.i("KmpRuntime", "${tagPrefix()}start turn session=${activeSession.id.value} tools=${request.tools.size} chars=$textChars parts=${input.parts.size} image=$imageCount text=$textParts new=$isNewSession engine=$ENGINE_ID")
+                logger?.i("KmpRuntime", "${scope.tagPrefix()}start turn session=${activeSession.id.value} tools=${request.tools.size} chars=$textChars parts=${input.parts.size} image=$imageCount text=$textParts new=$isNewSession engine=$ENGINE_ID")
                 val handle = activeSession.startTurn(input, binding = binding)
                 currentHandle = handle
-                val outcome = collectTurn(handle, request.tools, sink)
-                logger?.i("KmpRuntime", "${tagPrefix()}end turn session=${activeSession.id.value} status=${outcome.status} produced=${outcome.producedMessages} chars=${outcome.textChars}")
+                val outcome = collectTurn(handle, request.tools, sink, scope)
+                logger?.i("KmpRuntime", "${scope.tagPrefix()}end turn session=${activeSession.id.value} status=${outcome.status} produced=${outcome.producedMessages} chars=${outcome.textChars}")
             } catch (e: CancellationException) {
-                logger?.i("KmpRuntime", "${tagPrefix()}turn cancelled")
+                logger?.i("KmpRuntime", "${scope.tagPrefix()}turn cancelled")
                 throw e
             } catch (e: Exception) {
                 // No throwable is passed on: its message may embed a provider response body.
-                logger?.e("KmpRuntime", "${tagPrefix()}runTurn failed ${e::class.simpleName}: ${ProviderErrors.sanitizedForLog(e.message.orEmpty())}")
+                logger?.e("KmpRuntime", "${scope.tagPrefix()}runTurn failed ${e::class.simpleName}: ${ProviderErrors.sanitizedForLog(e.message.orEmpty())}")
                 sink.emit(TurnUpdate.Failed("اجرای موتور عامل با خطا متوقف شد: ${e.message ?: "خطای ناشناخته"}"))
             } finally {
                 currentHandle = null
-                pendingImages = emptyList()
-                lastTurnTools = emptyList()
+                currentScope = null
             }
         }
     }
@@ -466,10 +476,11 @@ class KmpAgentRuntime(
     ): TurnExecutionBinding {
         // Intersected with SUBAGENT_HOST_CEILING by the provider, so this is read-only already;
         // the filter is an extra guard in case the ceiling ever changes.
-        val readOnlyTools = lastTurnTools.filter { it.risk == RiskLevel.Low }
+        val parentTools = currentScope?.tools.orEmpty()
+        val readOnlyTools = parentTools.filter { it.risk == RiskLevel.Low }
         logger?.i(
             "KmpRuntime",
-            "${tagPrefix()}subagent child binding parent=$parentSessionId child=$childSessionId turn=$childTurnId " +
+            "${currentScope?.tagPrefix().orEmpty()}subagent child binding parent=$parentSessionId child=$childSessionId turn=$childTurnId " +
                 "preset=${policy.basePreset} write=${policy.allowWrite} shell=${policy.allowShell} " +
                 "spawn=${policy.canSpawn} readOnlyTools=${readOnlyTools.size}",
         )
@@ -478,7 +489,8 @@ class KmpAgentRuntime(
             providerTrustLevels = mapOf(ShopToolProvider.DEFAULT_PROVIDER_ID to ToolExecutionTrustLevel.TRUSTED_FIRST_PARTY),
             approvalPolicy = ApprovalPolicy.ASK,
             toolPolicyEvaluator = childToolPolicy(readOnlyTools.mapTo(hashSetOf()) { it.name }),
-            contextContributors = listOf(pendingImageContributor),
+            // A child has no images of its own: its input is the prompt text the parent sent.
+            contextContributors = emptyList(),
         )
     }
 
@@ -559,7 +571,7 @@ class KmpAgentRuntime(
     /** What one collected turn ended with; only counts and a status, never message text. */
     private data class TurnOutcome(val status: String, val producedMessages: Int, val textChars: Int)
 
-    private suspend fun collectTurn(handle: TurnHandle, tools: List<AgentTool>, sink: TurnSink): TurnOutcome {
+    private suspend fun collectTurn(handle: TurnHandle, tools: List<AgentTool>, sink: TurnSink, scope: TurnScope): TurnOutcome {
         val streamed = StringBuilder()
         var finalText: String? = null
         var failed = false
@@ -576,8 +588,8 @@ class KmpAgentRuntime(
                         sink.emit(TurnUpdate.TextDelta(event.text))
                     }
                 }
-                is TurnEvent.ItemStarted -> handleItem(event.item, tools, handledApprovals, handle, sink)
-                is TurnEvent.ItemUpdated -> handleItem(event.item, tools, handledApprovals, handle, sink)
+                is TurnEvent.ItemStarted -> handleItem(event.item, tools, handledApprovals, handle, sink, scope)
+                is TurnEvent.ItemUpdated -> handleItem(event.item, tools, handledApprovals, handle, sink, scope)
                 is TurnEvent.ItemCompleted -> when (val item = event.item) {
                     is SessionItem.ToolCall -> {
                         val output = item.output.orEmpty()
@@ -616,7 +628,7 @@ class KmpAgentRuntime(
                     failed = true
                     // Only the code and a body-free message: the runtime error text may carry a
                     // provider body, so it is sanitized before it reaches the log.
-                    logger?.e("KmpRuntime", "${tagPrefix()}turn failed code=${event.error.code} message=${ProviderErrors.sanitizedForLog(event.error.message)}")
+                    logger?.e("KmpRuntime", "${scope.tagPrefix()}turn failed code=${event.error.code} message=${ProviderErrors.sanitizedForLog(event.error.message)}")
                     sink.emit(TurnUpdate.Failed(persianError(event.error)))
                 }
                 is TurnEvent.TurnCompleted -> {
@@ -652,6 +664,7 @@ class KmpAgentRuntime(
         handledApprovals: MutableSet<String>,
         handle: TurnHandle,
         sink: TurnSink,
+        scope: TurnScope,
     ) {
         when (item) {
             is SessionItem.ToolCall -> {
@@ -662,7 +675,7 @@ class KmpAgentRuntime(
             is SessionItem.Approval -> {
                 if (!handledApprovals.add(item.id.value)) return
                 if (item.state != ApprovalState.PENDING) return
-                bridgeApproval(item, tools, sink)
+                bridgeApproval(item, tools, sink, scope)
             }
             is SessionItem.Question -> {
                 // The port has no question-answering surface and our tools never ask; fail the
@@ -680,11 +693,16 @@ class KmpAgentRuntime(
         }
     }
 
-    private suspend fun bridgeApproval(approval: SessionItem.Approval, tools: List<AgentTool>, sink: TurnSink) {
-        val gate = approvalGate
+    private suspend fun bridgeApproval(
+        approval: SessionItem.Approval,
+        tools: List<AgentTool>,
+        sink: TurnSink,
+        scope: TurnScope,
+    ) {
+        val gate = scope.gate
         if (gate == null) {
             val message = "تأیید اجرای ابزار «${approval.tool}» لازم است اما رابط تأیید در دسترس نیست؛ اجرا رد شد."
-            logger?.w("KmpRuntime", "${tagPrefix()}approval without gate tool=${approval.tool}")
+            logger?.w("KmpRuntime", "${scope.tagPrefix()}approval without gate tool=${approval.tool}")
             runCatching { approval.deny("رابط تأیید کاربر در دسترس نیست.") }
             recordDenied(approval, tools)
             sink.emit(TurnUpdate.Failed(message))
@@ -697,13 +715,13 @@ class KmpAgentRuntime(
             risk = risk,
             argsHash = sha256(approval.tool + approval.arguments),
         )
-        logger?.i("KmpRuntime", "${tagPrefix()}approval requested tool=${approval.tool} risk=$risk")
+        logger?.i("KmpRuntime", "${scope.tagPrefix()}approval requested tool=${approval.tool} risk=$risk")
         val decision = try {
             gate.request(pending)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            logger?.e("KmpRuntime", "${tagPrefix()}approval gate failed tool=${approval.tool}", e)
+            logger?.e("KmpRuntime", "${scope.tagPrefix()}approval gate failed tool=${approval.tool}", e)
             ApprovalDecision.Deny
         }
         val response = when (decision) {
@@ -712,7 +730,7 @@ class KmpAgentRuntime(
             ApprovalDecision.Deny -> approval.deny("کاربر اجرای این ابزار را رد کرد.")
         }
         if (decision == ApprovalDecision.Deny) recordDenied(approval, tools)
-        logger?.i("KmpRuntime", "${tagPrefix()}approval $decision tool=${approval.tool} risk=$risk response=$response")
+        logger?.i("KmpRuntime", "${scope.tagPrefix()}approval $decision tool=${approval.tool} risk=$risk response=$response")
         if (response != RespondResult.ACCEPTED) {
             sink.emit(TurnUpdate.Failed("پاسخ به درخواست تأیید ابزار «${approval.tool}» ثبت نشد ($response)."))
         }
