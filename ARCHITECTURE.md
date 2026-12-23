@@ -4,52 +4,57 @@ AI Shop Manager is an Android app (Kotlin, Jetpack Compose, Room, OkHttp) that p
 agent in front of a WordPress/WooCommerce store. This document describes the structure as
 it is now; the measured audit is in `ARCHITECTURE_AUDIT.md`.
 
-## One Gradle module, layered packages
+## Eight Gradle modules, one dependency direction
 
-The app is a single `:app` module with packages that depend in one direction:
+The code is split into Gradle modules, so a forbidden dependency is a compile error instead
+of a review comment:
 
 ```
-        MainActivity / ShopApp (composition root)
-                 │
-    ┌────────────┼──────────────┐
-    ▼            ▼              ▼
-  nav ──────► feature ──────► ui
-                 │
-                 ▼
-              agent ──► data ──► core
-                 │
-                 └──► core
+:core  ◄── :data  ◄── :agent
+  ▲        ▲            ▲
+  │        │            │
+  ├──── :ui             │
+  │        ▲            │
+  │        │            │
+  └── :composition ─────┘
+        ▲
+        │
+     :feature ──► :nav ──► :app
 ```
 
-The enforced rules (verified by counting imports across packages):
-
-| Package | May depend on | Must not depend on |
+| Module | May depend on | Must not depend on |
 | --- | --- | --- |
-| `core` | Kotlin/Android/platform only | `agent`, `data`, `feature`, `ui`, `nav` |
-| `data` | `core` | `agent`, `feature`, `ui`, `nav` |
-| `agent` | `core`, `data` | `feature`, `ui`, `nav` |
-| `ui` | `core` | `feature`, `agent`, `data` |
-| `feature` | `agent`, `data`, `core`, `ui` | `nav` |
-| `nav` | `feature`, `data` | - |
+| `:core` | Kotlin/Android/platform only | every other app module |
+| `:data` | `:core` | `:agent`, `:feature`, `:ui`, `:nav`, `:composition` |
+| `:agent` | `:core`, `:data` | `:feature`, `:ui`, `:nav` |
+| `:ui` | `:core` | `:feature`, `:agent`, `:data`, `:nav` |
+| `:composition` | `:core`, `:data`, `:agent` | `:feature`, `:ui`, `:nav`, `:app` |
+| `:feature` | `:composition`, `:agent`, `:data`, `:core`, `:ui` | `:nav`, `:app` |
+| `:nav` | `:feature`, `:composition`, `:data` | `:app` |
+| `:app` | everything (it is the shell) | - |
 
-`ShopApp.kt` is the composition root: it is the one place allowed to build both sides
-(`AppContainer`), because it wires them together.
+`:app` holds only the Android entry points (`MainActivity`, `ShopApp`); the composition
+root (`AppContainer`) is its own module below `:feature`, because screens take it as a
+parameter and `:nav` needs it too. `:core` and `:ui` own no resources of `:app`: the theme
+fonts live in `:ui`.
 
 Ports keep the direction one-way: `AgentToolServices` (agent) is implemented in
-`ChatViewModel` (feature) instead of the agent importing `AppContainer`; `McpConnection`
-(data) is implemented by `McpClient` (agent); `LogSink` (core) is implemented by the Room
-DAO at the composition root; `SetupState` lives in `core` because `feature` and `ui` both use it.
+`ChatViewModel` (feature) instead of the agent importing the container; `McpConnection`
+(data) is implemented by `McpClient` (agent); `LogSink` (core) is implemented at the
+composition root; `SetupState` lives in `core` because `feature` and `ui` both use it.
 
-## Packages
+## Modules and their packages
 
-| Package | Role | Files |
+| Module | Role | Files |
 | --- | --- | --- |
-| `core` | Models, `Outcome`/`AppError`, Jalali formatting, `AppLogger`, `SetupState`. No Android UI. | 5 |
-| `data` | Room (`ShopDatabase`), settings and profiles, `SecretStore`, WooCommerce REST/write clients, MCP connection port, attachment store. | 13 |
-| `agent` | The agent: runtime adapter, tools (shop, ledger, dev, shell, self, skills, MCP, logs), registry, plugins, modules, approvals, loop guards, sessions, memory. | 56 |
-| `feature` | Screens and their view models: chat, products, providers, dashboard, settings, MCP, logs, extensions, permissions, inventory, customers, invoice, system settings. | 41 |
-| `ui` | Shared Compose components and theme. | 6 |
-| `nav` | `ShopNavHost` and routes. | 1 |
+| `:core` | Models, `Outcome`/`AppError`, Jalali formatting, `AppLogger`, `SetupState`. No Android UI. | 5 |
+| `:data` | Room (`ShopDatabase`), settings and profiles, `SecretStore`, WooCommerce REST/write clients, MCP connection port, attachment store. | 13 |
+| `:agent` | The agent: runtime adapter, tools (shop, ledger, dev, shell, self, skills, MCP, logs, system), registry, plugins, modules, approvals, loop guards, sessions, memory. | 58 |
+| `:ui` | Shared Compose components, theme and the theme fonts. | 6 |
+| `:composition` | `AppContainer`: the composition root that builds every dependency. | 1 |
+| `:feature` | Screens and their view models: chat, products, providers, dashboard, settings, MCP, logs, extensions, permissions, inventory, customers, invoice, system settings. | 41 |
+| `:nav` | `ShopNavHost` and routes: the only module that knows every screen. | 1 |
+| `:app` | The Android shell: `MainActivity`, `ShopApp`. | 2 |
 
 ## The agent
 
