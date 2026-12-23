@@ -6,8 +6,8 @@ package ir.shopmanager.agent.runtime
  * The KMP adapter streams assistant text only for item ids ending in `.msg`
  * (KmpAgentRuntime's `MSG_SUFFIX` guess). If the runtime changes its id scheme, every
  * [TurnUpdate.TextDelta] is dropped and the live buffer stays blank, while the final text is
- * still delivered in [TurnUpdate.Completed]. The chat screen currently ignores that event
- * (`is TurnUpdate.Completed -> Unit` in ChatViewModel), so the reply would vanish.
+ * still delivered in [TurnUpdate.Completed]. The chat screen handles that event
+ * ([missingFinalText]), so the reply is appended once even when no delta arrived.
  *
  * No extra deduplication against [TurnUpdate.MessageProduced] is wanted: the chat screen only
  * appends produced messages to its history (it renders `ChatUi.items`), so treating them as
