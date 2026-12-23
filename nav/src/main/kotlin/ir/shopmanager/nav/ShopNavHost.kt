@@ -163,7 +163,7 @@ fun ShopNavHost(container: AppContainer, settings: ShopSettings) {
                 composable(Routes.EXTENSIONS) {
                     ExtensionsScreen(container.pluginRegistry, container.skillCatalog)
                 }
-                composable(Routes.PERMISSIONS) { AgentPermissionsScreen() }
+                composable(Routes.PERMISSIONS) { AgentPermissionsScreen(container) }
                 composable(Routes.SYSTEM) {
                     SystemSettingsScreen(
                         container = container,

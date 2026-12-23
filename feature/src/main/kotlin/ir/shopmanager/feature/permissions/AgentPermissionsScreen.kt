@@ -33,7 +33,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -43,7 +42,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import ir.shopmanager.ShopApp
+import ir.shopmanager.AppContainer
 import ir.shopmanager.agent.RiskLevel
 import ir.shopmanager.agent.profile.AgentProfile
 
@@ -58,10 +57,9 @@ private val CheckColumn: Dp = 88.dp
  * The callback is only wiring (the route and the settings entry live in the nav host).
  */
 @Composable
-fun AgentPermissionsScreen(onOpenSettings: () -> Unit = {}) {
-    // The route passes only the callback, so the composition root is resolved from the Application.
-    val context = LocalContext.current
-    val container = (context.applicationContext as ShopApp).container
+fun AgentPermissionsScreen(container: AppContainer, onOpenSettings: () -> Unit = {}) {
+    // The composition root is passed in like every other screen; a library module cannot
+    // resolve it from the Application class, which lives in the app shell.
     val vm: AgentPermissionsViewModel = viewModel {
         AgentPermissionsViewModel(container.settingsRepository, container.database.auditDao())
     }
