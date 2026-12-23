@@ -345,6 +345,8 @@ interface AgentToolServices {
     suspend fun recentAudit(limit: Int): List<AuditEntry>
     fun wooStore(url: String): WooStore?
     fun wooWriter(url: String): WooStoreWriter?
+    /** In-app log table, for the `logs.*` diagnostic tools; null keeps those tools off. */
+    fun logReader(): ir.shopmanager.agent.diagnostics.AppLogReader?
 }
 
 /**
@@ -382,6 +384,10 @@ fun buildAgentTools(
     tools += InventoryLedgerTools(services.inventoryLedger).all()
     tools += JsonTool()
     tools += HttpFetchTool(logger = services.logger, maxBytes = limits.httpFetchMaxBytes)
+    // Reading the app's own log needs no store and no terminal: it is the agent's window
+    // into why something failed, so it is available to every profile. `logs.clear` is Medium
+    // risk and still goes through the approval gate.
+    services.logReader()?.let { logs -> tools += ir.shopmanager.agent.diagnostics.LogTools(logs).all() }
     if (profile == AgentProfile.Developer) {
         val workspace = DeveloperWorkspace(
             workspaceDir,

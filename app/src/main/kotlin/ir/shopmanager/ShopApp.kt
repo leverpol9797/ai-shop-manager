@@ -24,6 +24,8 @@ import ir.shopmanager.agent.plugin.samples.ShopReportPlugin
 import ir.shopmanager.agent.plugin.samples.SkillHelperPlugin
 import ir.shopmanager.agent.plugin.PluginHost
 import ir.shopmanager.agent.plugin.PluginRegistry
+import ir.shopmanager.agent.module.ModuleRegistry
+import ir.shopmanager.agent.module.PluginModuleAdapter
 import ir.shopmanager.agent.registry.ToolRegistry
 import ir.shopmanager.agent.skill.FileSkillStorage
 import ir.shopmanager.agent.skill.SkillCatalog
@@ -137,6 +139,22 @@ class AppContainer(private val context: Context) {
             registry = pluginRegistry,
             plugins = listOf(ShopReportPlugin(), SkillHelperPlugin()),
             logger = logger,
+        )
+    }
+
+    /**
+     * Module system: compiled-in modules with dependency-aware lifecycle on top of the same
+     * tool registry. The existing plugins are adapted as modules so the system is not empty;
+     * [pluginRegistry] keeps working unchanged.
+     */
+    val moduleRegistry: ModuleRegistry by lazy {
+        ModuleRegistry(
+            toolRegistry = toolRegistry,
+            logger = logger,
+            modules = listOf(
+                PluginModuleAdapter(ShopReportPlugin()),
+                PluginModuleAdapter(SkillHelperPlugin()),
+            ),
         )
     }
 
