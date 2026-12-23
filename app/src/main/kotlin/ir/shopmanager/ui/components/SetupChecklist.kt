@@ -20,7 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import ir.shopmanager.feature.dashboard.SetupState
+import ir.shopmanager.core.model.SetupState
 
 /**
  * One row of the setup checklist: a check icon when done, an empty circle while pending,

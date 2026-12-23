@@ -106,6 +106,10 @@ class ModuleRegistry(
                     this.modules[manifest.id] = module
                     markFailed(manifest.id, "ماژول «${manifest.name}» مجوزهای ناشناخته درخواست کرده است: ${unknown.joinToString("، ")}")
                 }
+                !compatibleWithRuntime(manifest) -> {
+                    this.modules[manifest.id] = module
+                    markFailed(manifest.id, "ماژول «${manifest.name}» با نسخهٔ فعلی برنامه سازگار نیست (نیاز: ${compatRangeLabel(manifest)}، فعلی: $runtimeApiVersion).")
+                }
                 this.modules.containsKey(manifest.id) -> {
                     logger?.w(TAG, "duplicate module id ${manifest.id}; ignoring")
                 }
@@ -144,9 +148,9 @@ class ModuleRegistry(
                 "ماژول «${manifest.name}» مجوزهای ناشناخته درخواست کرده است: ${unknown.joinToString("، ")}",
             )
         }
-        if (manifest.compatRange.isNotBlank() && !Semver.atLeast(runtimeApiVersion, manifest.compatRange)) {
+        if (!compatibleWithRuntime(manifest)) {
             return@withLock failure(
-                "ماژول «${manifest.name}» با نسخهٔ فعلی برنامه سازگار نیست (نیاز: ${manifest.compatRange}، فعلی: $runtimeApiVersion).",
+                "ماژول «${manifest.name}» با نسخهٔ فعلی برنامه سازگار نیست (نیاز: ${compatRangeLabel(manifest)}، فعلی: $runtimeApiVersion).",
             )
         }
         modules[manifest.id] = module
@@ -344,7 +348,7 @@ class ModuleRegistry(
     fun get(id: String): ModuleRecord? = _records.value.firstOrNull { it.manifest.id == id }
 
     /** True when [id] is registered and currently started. */
-    fun isStarted(id: String): Boolean = states[id] == ModuleLifecycleState.Started
+    fun isStarted(id: String): Boolean = get(id)?.state == ModuleLifecycleState.Started
 
     // ---- internal ----
 
@@ -442,8 +446,9 @@ class ModuleRegistry(
     private suspend fun stopOne(module: ModuleApi) {
         val id = module.manifest.id
         val state = states[id] ?: ModuleLifecycleState.Registered
-        if (state != ModuleLifecycleState.Started && state != ModuleLifecycleState.Failed) {
-            // Still move Registered -> Stopped is harmless; but keep semantics simple.
+        if (state != ModuleLifecycleState.Started) {
+            // Nothing is running: only a fresh module moves to Stopped; a failed one keeps
+            // its error until it is explicitly restarted, so the UI can still show why.
             if (state == ModuleLifecycleState.Registered) {
                 states[id] = ModuleLifecycleState.Stopped
             }
@@ -500,6 +505,22 @@ class ModuleRegistry(
 
     private fun failure(message: String): Outcome<Unit> = Outcome.Err(AppError.Unknown(message))
     private fun failureHealth(message: String): Outcome<ModuleHealth> = Outcome.Err(AppError.Unknown(message))
+
+    /**
+     * A module declares the API it was written against with [ModuleManifest.apiVersion] and
+     * optionally the highest API it is compatible with via [ModuleManifest.compatRange].
+     * The runtime accepts it when its own API version lies in `[apiVersion, compatRange]`
+     * (or is at least [ModuleManifest.apiVersion] when no upper bound is declared).
+     */
+    private fun compatibleWithRuntime(manifest: ModuleManifest): Boolean {
+        val min = manifest.apiVersion
+        if (!Semver.atLeast(runtimeApiVersion, min)) return false
+        val max = manifest.compatRange
+        return max.isBlank() || Semver.compare(runtimeApiVersion, max) <= 0
+    }
+
+    private fun compatRangeLabel(manifest: ModuleManifest): String =
+        if (manifest.compatRange.isBlank()) manifest.apiVersion else "${manifest.apiVersion}..${manifest.compatRange}"
 
     companion object {
         private const val TAG = "ModuleRegistry"

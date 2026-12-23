@@ -1,5 +1,7 @@
 package ir.shopmanager.feature.dashboard
 
+import ir.shopmanager.core.model.SetupState
+
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import ir.shopmanager.AppContainer
@@ -14,21 +16,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-
-/**
- * What the home screen needs to know about setup. Flags come from non-secret settings plus
- * `SecretStore.contains(...)`; secret values are never read into the UI state.
- */
-data class SetupState(
-    val storeConfigured: Boolean = false,
-    val providerConfigured: Boolean = false,
-    val mcpConfigured: Boolean = false,
-    val terminalEnabled: Boolean = false,
-) {
-    /** Store connection and the model key are required; MCP and terminal are optional extras. */
-    val requiredComplete: Boolean get() = storeConfigured && providerConfigured
-    val allComplete: Boolean get() = requiredComplete && mcpConfigured && terminalEnabled
-}
 
 data class DashboardUi(
     val loading: Boolean = true,

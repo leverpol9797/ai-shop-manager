@@ -1,8 +1,6 @@
 package ir.shopmanager.core.common
 
 import android.util.Log
-import ir.shopmanager.data.local.AppLogDao
-import ir.shopmanager.data.local.AppLogEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -14,11 +12,19 @@ enum class LogLevel(val code: String, val labelFa: String) {
 }
 
 /**
+ * Where the in-app log table is persisted. The Room DAO satisfies this shape at the
+ * composition root, so `core` does not need to import `data`.
+ */
+fun interface LogSink {
+    suspend fun insert(timestamp: Long, level: String, tag: String, message: String)
+}
+
+/**
  * Writes to Logcat and to the in-app log table. Every message passes through [redact] first,
  * so API keys, WooCommerce keys and Authorization headers can never reach the log.
  */
 class AppLogger(
-    private val dao: AppLogDao?,
+    private val sink: LogSink?,
     private val scope: CoroutineScope,
 ) {
     fun d(tag: String, message: String) = log(LogLevel.Debug, tag, message)
@@ -36,10 +42,10 @@ class AppLogger(
             LogLevel.Error -> Log.ERROR
         }
         runCatching { Log.println(priority, tag.take(40), clean) }
-        val dao = dao ?: return
+        val sink = sink ?: return
         scope.launch {
             runCatching {
-                dao.insert(AppLogEntry(timestamp = System.currentTimeMillis(), level = level.code, tag = tag, message = clean))
+                sink.insert(System.currentTimeMillis(), level.code, tag, clean)
             }
         }
     }

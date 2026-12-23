@@ -6,6 +6,7 @@ import ir.shopmanager.agent.ToolResult
 import ir.shopmanager.agent.registry.ToolKind
 import ir.shopmanager.agent.registry.ToolManifest
 import ir.shopmanager.agent.registry.ToolRegistry
+import ir.shopmanager.agent.plugin.samples.ShopReportPlugin
 import ir.shopmanager.core.common.Outcome
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -447,5 +448,74 @@ class ModuleRegistryTest {
         registry.start("ui.module")
 
         assertEquals(ModuleLifecycleState.Started, registry.records.value.single().state)
+    }
+
+    // ---- compatibility & registration policy ----
+
+    @Test
+    fun `module outside the runtime api range is rejected`() = runTest {
+        val registry = ModuleRegistry(
+            toolRegistry = ToolRegistry(),
+            runtimeApiVersion = "1.5.0",
+        )
+        val tooNew = TestModule(manifest("future.module", compatRange = "2.0.0").copy(apiVersion = "2.0.0"))
+
+        val result = registry.register(tooNew)
+
+        assertTrue(result is Outcome.Err)
+        assertTrue(outcomeMessage(result).contains("سازگار نیست"))
+    }
+
+    @Test
+    fun `module within the runtime api range registers`() = runTest {
+        val registry = ModuleRegistry(toolRegistry = ToolRegistry(), runtimeApiVersion = "1.5.0")
+        val module = TestModule(manifest("compat.module", compatRange = "2.0.0").copy(apiVersion = "1.0.0"))
+
+        val result = registry.register(module)
+
+        assertTrue(result is Outcome.Ok)
+        assertEquals(ModuleLifecycleState.Registered, registry.get("compat.module")?.state)
+    }
+
+    @Test
+    fun `registration rejects unknown permissions`() = runTest {
+        val registry = ModuleRegistry(toolRegistry = ToolRegistry())
+        val module = TestModule(manifest("perm.module", permissions = listOf("cosmic.power")))
+
+        val result = registry.register(module)
+
+        assertTrue(result is Outcome.Err)
+        assertTrue(outcomeMessage(result).contains("cosmic.power"))
+    }
+
+    @Test
+    fun `duplicate registration is rejected`() = runTest {
+        val registry = registry(TestModule(manifest("dup.module")))
+
+        val result = registry.register(TestModule(manifest("dup.module")))
+
+        assertTrue(result is Outcome.Err)
+        assertTrue(outcomeMessage(result).contains("قبلاً ثبت"))
+    }
+
+    // ---- plugin adapter ----
+
+    @Test
+    fun `plugin adapter maps the plugin manifest and runs install`() = runTest {
+        val plugin = ShopReportPlugin()
+        val adapter = PluginModuleAdapter(plugin)
+        val tools = ToolRegistry()
+        val registry = ModuleRegistry(toolRegistry = tools, modules = listOf(adapter))
+
+        assertEquals(plugin.manifest.id, adapter.manifest.id)
+        assertEquals(plugin.manifest.version, adapter.manifest.version)
+        assertEquals(plugin.manifest.permissions, adapter.manifest.permissions)
+        assertEquals(plugin.manifest.tools, adapter.manifest.provides)
+
+        assertTrue(registry.start(plugin.manifest.id) is Outcome.Ok)
+        assertNotNull(tools.get("report.low_stock_summary"))
+
+        assertTrue(registry.stop(plugin.manifest.id) is Outcome.Ok)
+        assertNull(tools.get("report.low_stock_summary"))
     }
 }
